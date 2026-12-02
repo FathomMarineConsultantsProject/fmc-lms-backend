@@ -9,7 +9,7 @@ import {
     updateScormCourse,
     duplicateScormCourse,
     deleteScormCourse
-} from "../controller/scormController.js";
+} from "../controller/scormCourseController.js";
 
 const router = express.Router();
 
