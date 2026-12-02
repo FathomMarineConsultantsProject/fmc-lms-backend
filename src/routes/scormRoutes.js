@@ -2,12 +2,14 @@ import express from "express";
 import { requireAuth } from "../middleware/requireAuth.js";
 
 import {
+    // SECTION 1: COURSE MANAGEMENT
     createScormCourse,
     getScormCourses,
     getScormCourseById,
     updateScormCourse,
     duplicateScormCourse,
     archiveScormCourse,
+
     // SECTION 2: VERSION MANAGEMENT
     getScormVersions,
     createScormVersion,
@@ -16,10 +18,14 @@ import {
 
 const router = express.Router();
 
+// Authentication middleware
 router.use(requireAuth);
 
-// SCORM authoring permissions
-router.use((req, res, next) => {
+// =====================================================
+// SCORM AUTHOR AUTHORIZATION MIDDLEWARE
+// =====================================================
+
+const requireScormAuthor = (req, res, next) => {
     const roleId = Number(req.user?.role_id);
 
     if (![1, 2].includes(roleId)) {
@@ -30,35 +36,51 @@ router.use((req, res, next) => {
     }
 
     next();
-});
+};
 
-// 1. Create SCORM training
-router.post("/courses", createScormCourse);
+// =====================================================
+// SECTION 1: COURSE MANAGEMENT (6 APIs)
+// =====================================================
 
-// 2. Get all SCORM training
-router.get("/courses", getScormCourses);
+router.post(
+    "/courses",
+    requireScormAuthor,
+    createScormCourse
+);
 
-// 3. Get individual SCORM training
-router.get("/courses/:courseId", getScormCourseById);
+router.get(
+    "/courses",
+    requireScormAuthor,
+    getScormCourses
+);
 
-// 4. Update SCORM training
-router.patch("/courses/:courseId", updateScormCourse);
+router.get(
+    "/courses/:courseId",
+    requireScormAuthor,
+    getScormCourseById
+);
 
-// 5. Duplicate SCORM training
+router.patch(
+    "/courses/:courseId",
+    requireScormAuthor,
+    updateScormCourse
+);
+
 router.post(
     "/courses/:courseId/duplicate",
+    requireScormAuthor,
     duplicateScormCourse
 );
 
-// 6. Archive SCORM training
 router.patch(
     "/courses/:courseId/archive",
+    requireScormAuthor,
     archiveScormCourse
 );
 
-// ============================================
-// SECTION 2: VERSION MANAGEMENT
-// ============================================
+// =====================================================
+// SECTION 2: VERSION MANAGEMENT (3 APIs)
+// =====================================================
 
 router.get(
     "/courses/:courseId/versions",
@@ -77,4 +99,5 @@ router.get(
     requireScormAuthor,
     getScormVersionById
 );
+
 export { router };
