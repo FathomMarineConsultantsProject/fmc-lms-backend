@@ -1508,3 +1508,925 @@ export const archiveScormCourse = async (req, res) => {
         return handleError(res, error, "archive SCORM training");
     }
 };
+
+// =====================================================
+// 7. GET ALL SCORM VERSIONS
+// =====================================================
+
+export const getScormVersions = async (req, res) => {
+    try {
+        const actor = getActor(req);
+
+        const courseId = validateUUID(
+            req.params.courseId,
+            "course ID"
+        );
+
+        const params = [courseId];
+        const scope = addCourseScope(actor, params);
+
+        const result = await db.query(
+            `
+            SELECT
+                c.course_id,
+                c.title,
+                c.status AS course_status,
+                c.company_id,
+                c.current_version_id,
+
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'version_id', v.version_id,
+                                'version_number', v.version_number,
+                                'revision', v.revision,
+                                'schema_version', v.schema_version,
+                                'status', v.status,
+                                'version_notes', v.version_notes,
+                                'player_version', v.player_version,
+
+                                'is_current',
+                                COALESCE(
+                                    v.version_id = c.current_version_id,
+                                    FALSE
+                                ),
+
+                                'created_by', v.created_by,
+                                'created_by_name', creator.full_name,
+
+                                'published_by', v.published_by,
+                                'published_by_name', publisher.full_name,
+
+                                'created_at', v.created_at,
+                                'updated_at', v.updated_at,
+                                'published_at', v.published_at,
+
+                                'total_lessons', (
+                                    SELECT COUNT(*)
+                                    FROM public.scorm_lessons l
+                                    WHERE l.version_id = v.version_id
+                                    AND l.lesson_type = 'learning'
+                                ),
+
+                                'total_assessments', (
+                                    SELECT COUNT(*)
+                                    FROM public.scorm_lessons l
+                                    WHERE l.version_id = v.version_id
+                                    AND l.lesson_type = 'assessment'
+                                ),
+
+                                'total_blocks', (
+                                    SELECT COUNT(*)
+                                    FROM public.scorm_blocks b
+                                    JOIN public.scorm_lessons l
+                                        ON l.lesson_id = b.lesson_id
+                                    WHERE l.version_id = v.version_id
+                                ),
+
+                                'total_questions', (
+                                    SELECT COUNT(*)
+                                    FROM public.scorm_questions q
+                                    JOIN public.scorm_lessons l
+                                        ON l.lesson_id = q.lesson_id
+                                    WHERE l.version_id = v.version_id
+                                ),
+
+                                'total_packages', (
+                                    SELECT COUNT(*)
+                                    FROM public.scorm_packages p
+                                    WHERE p.version_id = v.version_id
+                                    AND p.validation_status = 'valid'
+                                )
+                            )
+                            ORDER BY v.version_number DESC
+                        )
+
+                        FROM public.scorm_versions v
+
+                        LEFT JOIN public.users creator
+                            ON creator.user_id = v.created_by
+
+                        LEFT JOIN public.users publisher
+                            ON publisher.user_id = v.published_by
+
+                        WHERE v.course_id = c.course_id
+                    ),
+                    '[]'::jsonb
+                ) AS versions
+
+            FROM public.scorm_courses c
+
+            WHERE c.course_id = $1
+            AND ${scope}
+            `,
+            params
+        );
+
+        if (!result.rows.length) {
+            throw apiError(404, "SCORM training not found");
+        }
+
+        const course = result.rows[0];
+
+        return res.status(200).json({
+            success: true,
+            message: "SCORM versions retrieved successfully",
+            count: course.versions.length,
+            data: course
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            "retrieve SCORM versions"
+        );
+    }
+};
+
+// =====================================================
+// 8. CREATE NEW SCORM VERSION
+// =====================================================
+
+export const createScormVersion = async (req, res) => {
+    try {
+        const actor = getActor(req);
+        const body = validateBody(req.body ?? {});
+
+        const courseId = validateUUID(
+            req.params.courseId,
+            "course ID"
+        );
+
+        const allowedFields = [
+            "source_version_id",
+            "version_notes"
+        ];
+
+        const invalidFields = Object.keys(body).filter(
+            key => !allowedFields.includes(key)
+        );
+
+        if (invalidFields.length) {
+            throw apiError(
+                400,
+                `Unsupported fields: ${invalidFields.join(", ")}`
+            );
+        }
+
+        const sourceVersionId = body.source_version_id == null
+            ? null
+            : validateUUID(
+                body.source_version_id,
+                "source_version_id"
+            );
+
+        const versionNotes = has(body, "version_notes")
+            ? validateText(
+                body.version_notes,
+                "version_notes",
+                5000,
+                true
+            )
+            : null;
+
+        const result = await withTransaction(async client => {
+
+            // STEP 1: Lock and validate parent course
+
+            const course = await lockCourse(
+                client,
+                actor,
+                courseId
+            );
+
+            if (course.status === "archived") {
+                throw apiError(
+                    409,
+                    "Archived training cannot have new versions"
+                );
+            }
+
+            await validateCompany(
+                client,
+                course.company_id
+            );
+
+            // STEP 2: Check for an existing active draft
+
+            const existingDraftResult = await client.query(
+                `
+                SELECT
+                    version_id,
+                    version_number,
+                    revision,
+                    status
+                FROM public.scorm_versions
+                WHERE course_id = $1
+                AND status IN ('draft', 'in_review')
+                FOR UPDATE
+                `,
+                [courseId]
+            );
+
+            if (existingDraftResult.rows.length) {
+                throw apiError(
+                    409,
+                    "An active draft already exists for this training"
+                );
+            }
+
+            // STEP 3: Determine source version
+
+            const selectedVersionId =
+                sourceVersionId ??
+                course.current_version_id;
+
+            if (!selectedVersionId) {
+                throw apiError(
+                    409,
+                    "No published source version is available"
+                );
+            }
+
+            // STEP 4: Retrieve published source version
+
+            const sourceVersionResult = await client.query(
+                `
+                SELECT *
+                FROM public.scorm_versions
+                WHERE version_id = $1
+                AND course_id = $2
+                AND status = 'published'
+                FOR UPDATE
+                `,
+                [selectedVersionId, courseId]
+            );
+
+            if (!sourceVersionResult.rows.length) {
+                throw apiError(
+                    404,
+                    "Published source version not found"
+                );
+            }
+
+            const sourceVersion =
+                sourceVersionResult.rows[0];
+
+            // STEP 5: Calculate next version number
+
+            const nextVersionResult = await client.query(
+                `
+                SELECT
+                    COALESCE(MAX(version_number), 0) + 1
+                    AS next_version_number
+                FROM public.scorm_versions
+                WHERE course_id = $1
+                `,
+                [courseId]
+            );
+
+            const nextVersionNumber =
+                nextVersionResult.rows[0].next_version_number;
+
+            // STEP 6: Retrieve source lessons
+
+            const lessonsResult = await client.query(
+                `
+                SELECT *
+                FROM public.scorm_lessons
+                WHERE version_id = $1
+                ORDER BY sort_order
+                `,
+                [selectedVersionId]
+            );
+
+            // STEP 7: Retrieve source content blocks
+
+            const blocksResult = await client.query(
+                `
+                SELECT b.*
+                FROM public.scorm_blocks b
+                JOIN public.scorm_lessons l
+                    ON l.lesson_id = b.lesson_id
+                WHERE l.version_id = $1
+                ORDER BY l.sort_order, b.sort_order
+                `,
+                [selectedVersionId]
+            );
+
+            // STEP 8: Retrieve assessment questions
+
+            const questionsResult = await client.query(
+                `
+                SELECT q.*
+                FROM public.scorm_questions q
+                JOIN public.scorm_lessons l
+                    ON l.lesson_id = q.lesson_id
+                WHERE l.version_id = $1
+                ORDER BY l.sort_order, q.sort_order
+                `,
+                [selectedVersionId]
+            );
+
+            // STEP 9: Retrieve block-media relationships
+
+            const blockAssetsResult = await client.query(
+                `
+                SELECT ba.*
+                FROM public.scorm_block_assets ba
+                JOIN public.scorm_blocks b
+                    ON b.block_id = ba.block_id
+                JOIN public.scorm_lessons l
+                    ON l.lesson_id = b.lesson_id
+                WHERE l.version_id = $1
+                `,
+                [selectedVersionId]
+            );
+
+            const lessons = lessonsResult.rows;
+            const blocks = blocksResult.rows;
+            const questions = questionsResult.rows;
+            const blockAssets = blockAssetsResult.rows;
+
+            // STEP 10: Validate media ownership
+
+            await validateCoverAsset(
+                client,
+                course.cover_asset_id,
+                course.company_id
+            );
+
+            await validateAssets(
+                client,
+                blockAssets.map(asset => asset.asset_id),
+                course.company_id
+            );
+
+            // STEP 11: Generate new identifiers
+
+            const newVersionId = randomUUID();
+            const idMap = new Map();
+
+            idMap.set(
+                sourceVersion.version_id,
+                newVersionId
+            );
+
+            for (const lesson of lessons) {
+                idMap.set(
+                    lesson.lesson_id,
+                    randomUUID()
+                );
+            }
+
+            for (const block of blocks) {
+                idMap.set(
+                    block.block_id,
+                    randomUUID()
+                );
+            }
+
+            for (const question of questions) {
+                idMap.set(
+                    question.question_id,
+                    randomUUID()
+                );
+            }
+
+            for (const asset of blockAssets) {
+                idMap.set(
+                    asset.block_asset_id,
+                    randomUUID()
+                );
+            }
+
+            // Helper for copying JSONB with remapped IDs
+
+            const copyJson = value =>
+                json(remapReferences(value, idMap));
+
+            // STEP 12: Create the new draft version
+
+            const newVersionResult = await client.query(
+                `
+                INSERT INTO public.scorm_versions (
+                    version_id,
+                    course_id,
+                    version_number,
+                    revision,
+                    schema_version,
+                    status,
+                    theme_config,
+                    navigation_config,
+                    completion_config,
+                    version_notes,
+                    created_by,
+                    updated_by
+                )
+                VALUES (
+                    $1, $2, $3, 1, $4, 'draft',
+                    $5::jsonb,
+                    $6::jsonb,
+                    $7::jsonb,
+                    $8, $9, $9
+                )
+                RETURNING *
+                `,
+                [
+                    newVersionId,
+                    courseId,
+                    nextVersionNumber,
+                    sourceVersion.schema_version,
+
+                    copyJson(sourceVersion.theme_config),
+                    copyJson(sourceVersion.navigation_config),
+                    copyJson(sourceVersion.completion_config),
+
+                    versionNotes,
+                    actor.userId
+                ]
+            );
+
+            // STEP 13: Copy all lessons
+
+            for (const lesson of lessons) {
+                await client.query(
+                    `
+                    INSERT INTO public.scorm_lessons (
+                        lesson_id,
+                        version_id,
+                        title,
+                        description,
+                        lesson_type,
+                        sort_order,
+                        settings,
+                        estimated_duration_minutes,
+                        is_mandatory
+                    )
+                    VALUES (
+                        $1, $2, $3, $4, $5,
+                        $6, $7::jsonb, $8, $9
+                    )
+                    `,
+                    [
+                        idMap.get(lesson.lesson_id),
+                        newVersionId,
+                        lesson.title,
+                        lesson.description,
+                        lesson.lesson_type,
+                        lesson.sort_order,
+
+                        copyJson(lesson.settings),
+
+                        lesson.estimated_duration_minutes,
+                        lesson.is_mandatory
+                    ]
+                );
+            }
+
+            // STEP 14: Copy all content blocks
+
+            for (const block of blocks) {
+                await client.query(
+                    `
+                    INSERT INTO public.scorm_blocks (
+                        block_id,
+                        lesson_id,
+                        block_type,
+                        block_variant,
+                        schema_version,
+                        sort_order,
+                        content,
+                        settings,
+                        styles,
+                        is_mandatory
+                    )
+                    VALUES (
+                        $1, $2, $3, $4, $5, $6,
+                        $7::jsonb,
+                        $8::jsonb,
+                        $9::jsonb,
+                        $10
+                    )
+                    `,
+                    [
+                        idMap.get(block.block_id),
+                        idMap.get(block.lesson_id),
+                        block.block_type,
+                        block.block_variant,
+                        block.schema_version,
+                        block.sort_order,
+
+                        copyJson(block.content),
+                        copyJson(block.settings),
+                        copyJson(block.styles),
+
+                        block.is_mandatory
+                    ]
+                );
+            }
+
+            // STEP 15: Copy assessment questions
+
+            for (const question of questions) {
+                await client.query(
+                    `
+                    INSERT INTO public.scorm_questions (
+                        question_id,
+                        lesson_id,
+                        question_type,
+                        question_text,
+                        options,
+                        correct_answer,
+                        correct_feedback,
+                        incorrect_feedback,
+                        marks,
+                        sort_order,
+                        settings
+                    )
+                    VALUES (
+                        $1, $2, $3, $4,
+                        $5::jsonb,
+                        $6::jsonb,
+                        $7, $8, $9, $10,
+                        $11::jsonb
+                    )
+                    `,
+                    [
+                        idMap.get(question.question_id),
+                        idMap.get(question.lesson_id),
+                        question.question_type,
+                        question.question_text,
+
+                        copyJson(question.options),
+                        copyJson(question.correct_answer),
+
+                        question.correct_feedback,
+                        question.incorrect_feedback,
+                        question.marks,
+                        question.sort_order,
+
+                        copyJson(question.settings)
+                    ]
+                );
+            }
+
+            // STEP 16: Copy media relationships
+
+            for (const asset of blockAssets) {
+                await client.query(
+                    `
+                    INSERT INTO public.scorm_block_assets (
+                        block_asset_id,
+                        block_id,
+                        asset_id,
+                        usage_role,
+                        sort_order
+                    )
+                    VALUES ($1, $2, $3, $4, $5)
+                    `,
+                    [
+                        idMap.get(asset.block_asset_id),
+                        idMap.get(asset.block_id),
+                        asset.asset_id,
+                        asset.usage_role,
+                        asset.sort_order
+                    ]
+                );
+            }
+
+            // STEP 17: Update course modification details
+
+            await client.query(
+                `
+                UPDATE public.scorm_courses
+                SET
+                    updated_by = $1,
+                    updated_at = NOW()
+                WHERE course_id = $2
+                `,
+                [actor.userId, courseId]
+            );
+
+            // Do not modify current_version_id.
+            // Do not modify the published course status.
+            // Do not copy previous learner records.
+
+            return {
+                course_id: courseId,
+
+                source_version_id:
+                    sourceVersion.version_id,
+
+                source_version_number:
+                    sourceVersion.version_number,
+
+                current_version_id:
+                    course.current_version_id,
+
+                draft_version:
+                    newVersionResult.rows[0],
+
+                copied_content: {
+                    lessons: lessons.length,
+                    blocks: blocks.length,
+                    questions: questions.length,
+                    asset_relationships: blockAssets.length
+                }
+            };
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: "New SCORM draft version created successfully",
+            data: result
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            "create SCORM version"
+        );
+    }
+};
+
+// =====================================================
+// 9. GET SCORM VERSION BY ID
+// =====================================================
+
+export const getScormVersionById = async (req, res) => {
+    try {
+        const actor = getActor(req);
+
+        const versionId = validateUUID(
+            req.params.versionId,
+            "version ID"
+        );
+
+        const params = [versionId];
+        const scope = addCourseScope(actor, params, "c");
+
+        const result = await db.query(
+            `
+            SELECT
+
+                -- COURSE INFORMATION
+
+                to_jsonb(c) AS course,
+
+                -- VERSION INFORMATION
+
+                to_jsonb(v) AS version,
+
+                creator.full_name AS created_by_name,
+                publisher.full_name AS published_by_name,
+
+                COALESCE(
+                    v.version_id = c.current_version_id,
+                    FALSE
+                ) AS is_current_version,
+
+                -- LESSON STRUCTURE
+
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+
+                            to_jsonb(l) ||
+
+                            jsonb_build_object(
+
+                                -- CONTENT BLOCKS
+
+                                'blocks',
+
+                                COALESCE(
+                                    (
+                                        SELECT jsonb_agg(
+
+                                            to_jsonb(b) ||
+
+                                            jsonb_build_object(
+
+                                                -- MEDIA ASSETS
+
+                                                'assets',
+
+                                                COALESCE(
+                                                    (
+                                                        SELECT jsonb_agg(
+                                                            jsonb_build_object(
+                                                                'block_asset_id',
+                                                                ba.block_asset_id,
+
+                                                                'asset_id',
+                                                                ba.asset_id,
+
+                                                                'usage_role',
+                                                                ba.usage_role,
+
+                                                                'sort_order',
+                                                                ba.sort_order,
+
+                                                                'asset_type',
+                                                                a.asset_type,
+
+                                                                'original_filename',
+                                                                a.original_filename,
+
+                                                                'mime_type',
+                                                                a.mime_type,
+
+                                                                'file_size_bytes',
+                                                                a.file_size_bytes,
+
+                                                                'metadata',
+                                                                a.metadata,
+
+                                                                'status',
+                                                                a.status
+                                                            )
+
+                                                            ORDER BY
+                                                                ba.sort_order,
+                                                                ba.block_asset_id
+                                                        )
+
+                                                        FROM
+                                                            public.scorm_block_assets ba
+
+                                                        JOIN public.scorm_assets a
+                                                            ON a.asset_id = ba.asset_id
+
+                                                        WHERE ba.block_id = b.block_id
+
+                                                        AND (
+                                                            a.company_id IS NULL
+                                                            OR
+                                                            a.company_id = c.company_id
+                                                        )
+                                                    ),
+                                                    '[]'::jsonb
+                                                )
+                                            )
+
+                                            ORDER BY b.sort_order
+                                        )
+
+                                        FROM public.scorm_blocks b
+
+                                        WHERE b.lesson_id = l.lesson_id
+                                    ),
+                                    '[]'::jsonb
+                                ),
+
+                                -- ASSESSMENT QUESTIONS
+
+                                'questions',
+
+                                COALESCE(
+                                    (
+                                        SELECT jsonb_agg(
+                                            to_jsonb(q)
+                                            ORDER BY q.sort_order
+                                        )
+
+                                        FROM public.scorm_questions q
+
+                                        WHERE q.lesson_id = l.lesson_id
+                                    ),
+                                    '[]'::jsonb
+                                )
+                            )
+
+                            ORDER BY l.sort_order
+                        )
+
+                        FROM public.scorm_lessons l
+
+                        WHERE l.version_id = v.version_id
+                    ),
+                    '[]'::jsonb
+                ) AS lessons,
+
+                -- GENERATED SCORM PACKAGES
+
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'package_id',
+                                p.package_id,
+
+                                'package_filename',
+                                p.package_filename,
+
+                                'scorm_standard',
+                                p.scorm_standard,
+
+                                'player_version',
+                                p.player_version,
+
+                                'package_size_bytes',
+                                p.package_size_bytes,
+
+                                'validation_status',
+                                p.validation_status,
+
+                                'generated_at',
+                                p.generated_at,
+
+                                'generated_by',
+                                p.generated_by
+                            )
+
+                            ORDER BY p.generated_at DESC
+                        )
+
+                        FROM public.scorm_packages p
+
+                        WHERE p.version_id = v.version_id
+                    ),
+                    '[]'::jsonb
+                ) AS packages
+
+            FROM public.scorm_versions v
+
+            JOIN public.scorm_courses c
+                ON c.course_id = v.course_id
+
+            LEFT JOIN public.users creator
+                ON creator.user_id = v.created_by
+
+            LEFT JOIN public.users publisher
+                ON publisher.user_id = v.published_by
+
+            WHERE v.version_id = $1
+
+            AND ${scope}
+            `,
+            params
+        );
+
+        if (!result.rows.length) {
+            throw apiError(
+                404,
+                "SCORM version not found"
+            );
+        }
+
+        const data = result.rows[0];
+
+        // CALCULATE VERSION SUMMARY
+
+        const summary = {
+            total_lessons: 0,
+            total_assessments: 0,
+            total_blocks: 0,
+            total_questions: 0,
+            total_asset_relationships: 0,
+            total_packages: data.packages.length
+        };
+
+        for (const lesson of data.lessons) {
+
+            if (lesson.lesson_type === "learning") {
+                summary.total_lessons++;
+            }
+
+            if (lesson.lesson_type === "assessment") {
+                summary.total_assessments++;
+            }
+
+            summary.total_blocks +=
+                lesson.blocks.length;
+
+            summary.total_questions +=
+                lesson.questions.length;
+
+            for (const block of lesson.blocks) {
+                summary.total_asset_relationships +=
+                    block.assets.length;
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "SCORM version retrieved successfully",
+            data: {
+                ...data,
+                summary
+            }
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            "retrieve SCORM version"
+        );
+    }
+};

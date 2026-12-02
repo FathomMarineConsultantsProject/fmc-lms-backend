@@ -7,7 +7,11 @@ import {
     getScormCourseById,
     updateScormCourse,
     duplicateScormCourse,
-    archiveScormCourse
+    archiveScormCourse,
+    // SECTION 2: VERSION MANAGEMENT
+    getScormVersions,
+    createScormVersion,
+    getScormVersionById
 } from "../controller/scormCourseController.js";
 
 const router = express.Router();
@@ -52,4 +56,25 @@ router.patch(
     archiveScormCourse
 );
 
+// ============================================
+// SECTION 2: VERSION MANAGEMENT
+// ============================================
+
+router.get(
+    "/courses/:courseId/versions",
+    requireScormAuthor,
+    getScormVersions
+);
+
+router.post(
+    "/courses/:courseId/versions",
+    requireScormAuthor,
+    createScormVersion
+);
+
+router.get(
+    "/versions/:versionId",
+    requireScormAuthor,
+    getScormVersionById
+);
 export { router };
