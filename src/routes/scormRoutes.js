@@ -8,7 +8,15 @@ import {
     getScormCourseById,
     updateScormCourse,
     duplicateScormCourse,
-    deleteScormCourse
+    deleteScormCourse,
+
+    // LESSON MANAGEMENT
+
+    createScormLesson,
+    updateScormLesson,
+    deleteScormLesson,
+    duplicateScormLesson,
+    reorderScormLessons
 } from "../controller/scormCourseController.js";
 
 const router = express.Router();
@@ -90,6 +98,50 @@ router.delete(
     "/courses/:courseId",
     requireScormAuthor,
     deleteScormCourse
+);
+
+// =====================================================
+// SECTION 2 — LESSON MANAGEMENT
+// =====================================================
+
+// 7. CREATE SCORM LESSON
+
+router.post(
+    "/courses/:courseId/lessons",
+    requireScormAuthor,
+    createScormLesson
+);
+
+// 8. UPDATE SCORM LESSON
+
+router.patch(
+    "/lessons/:lessonId",
+    requireScormAuthor,
+    updateScormLesson
+);
+
+// 9. DELETE SCORM LESSON
+
+router.delete(
+    "/lessons/:lessonId",
+    requireScormAuthor,
+    deleteScormLesson
+);
+
+// 10. DUPLICATE SCORM LESSON
+
+router.post(
+    "/lessons/:lessonId/duplicate",
+    requireScormAuthor,
+    duplicateScormLesson
+);
+
+// 11. REORDER SCORM LESSONS
+
+router.patch(
+    "/courses/:courseId/lessons/reorder",
+    requireScormAuthor,
+    reorderScormLessons
 );
 
 export { router };

@@ -966,6 +966,354 @@ function buildCourseSummary(lessons, packages) {
     return summary;
 }
 
+
+
+
+
+
+
+// =====================================================
+// LESSON MANAGEMENT — COMMON HELPERS
+// =====================================================
+
+const SCORM_LESSON_TYPES = [
+    "learning",
+    "assessment"
+];
+
+const LESSON_EDITABLE_FIELDS = [
+    "title",
+    "description",
+    "lesson_type",
+    "settings",
+    "estimated_duration_minutes",
+    "is_mandatory"
+];
+
+// =====================================================
+// VALIDATE LESSON DATA
+// =====================================================
+
+function getLessonMetadata(body, isCreate = false) {
+    const data = {};
+
+    // TITLE
+
+    if (isCreate || has(body, "title")) {
+        data.title = validateText(
+            body.title,
+            "title",
+            255
+        );
+    }
+
+    // DESCRIPTION
+
+    if (has(body, "description")) {
+        data.description = validateText(
+            body.description,
+            "description",
+            50000,
+            true
+        );
+    }
+
+    // LESSON TYPE
+
+    if (isCreate || has(body, "lesson_type")) {
+        const lessonType = has(body, "lesson_type")
+            ? body.lesson_type
+            : "learning";
+
+        if (!SCORM_LESSON_TYPES.includes(lessonType)) {
+            throw apiError(
+                400,
+                "lesson_type must be learning or assessment"
+            );
+        }
+
+        data.lesson_type = lessonType;
+    }
+
+    // LESSON SETTINGS
+
+    if (has(body, "settings")) {
+        const settings = body.settings;
+
+        if (
+            !settings ||
+            typeof settings !== "object" ||
+            Array.isArray(settings)
+        ) {
+            throw apiError(
+                400,
+                "settings must be a JSON object"
+            );
+        }
+
+        data.settings = settings;
+    }
+
+    // ESTIMATED DURATION
+
+    if (has(body, "estimated_duration_minutes")) {
+        const duration =
+            body.estimated_duration_minutes;
+
+        if (
+            duration !== null &&
+            (
+                !Number.isInteger(duration) ||
+                duration < 0 ||
+                duration > 2147483647
+            )
+        ) {
+            throw apiError(
+                400,
+                "Invalid estimated_duration_minutes"
+            );
+        }
+
+        data.estimated_duration_minutes = duration;
+    }
+
+    // MANDATORY LESSON
+
+    if (has(body, "is_mandatory")) {
+        if (typeof body.is_mandatory !== "boolean") {
+            throw apiError(
+                400,
+                "is_mandatory must be a boolean"
+            );
+        }
+
+        data.is_mandatory = body.is_mandatory;
+    }
+
+    return data;
+}
+
+// =====================================================
+// GET AND LOCK AUTHORIZED LESSON
+// =====================================================
+
+async function lockScormLesson(
+    client,
+    actor,
+    lessonId
+) {
+    const params = [lessonId];
+
+    const scope = addCourseScope(
+        actor,
+        params,
+        "c"
+    );
+
+    // Identify authorized parent course.
+
+    const parentResult = await client.query(
+        `
+        SELECT l.course_id
+        FROM public.scorm_lessons l
+        JOIN public.scorm_courses c
+            ON c.course_id = l.course_id
+        WHERE l.lesson_id = $1
+        AND c.is_deleted = FALSE
+        AND ${scope}
+        `,
+        params
+    );
+
+    if (!parentResult.rows.length) {
+        throw apiError(
+            404,
+            "SCORM lesson not found"
+        );
+    }
+
+    const courseId =
+        parentResult.rows[0].course_id;
+
+    // Always lock the course before its content.
+    // This maintains a consistent locking order.
+
+    const course = await lockCourse(
+        client,
+        actor,
+        courseId
+    );
+
+    // Retrieve and lock lesson after parent lock.
+
+    const lessonResult = await client.query(
+        `
+        SELECT *
+        FROM public.scorm_lessons
+        WHERE lesson_id = $1
+        AND course_id = $2
+        FOR UPDATE
+        `,
+        [lessonId, courseId]
+    );
+
+    if (!lessonResult.rows.length) {
+        throw apiError(
+            404,
+            "SCORM lesson not found"
+        );
+    }
+
+    return {
+        course,
+        lesson: lessonResult.rows[0]
+    };
+}
+
+// =====================================================
+// GET NEXT LESSON SORT ORDER
+// =====================================================
+
+async function getNextScormLessonOrder(
+    client,
+    courseId
+) {
+    const result = await client.query(
+        `
+        SELECT
+            COALESCE(
+                MAX(sort_order)::BIGINT,
+                -1
+            ) + 1 AS next_sort_order
+        FROM public.scorm_lessons
+        WHERE course_id = $1
+        `,
+        [courseId]
+    );
+
+    const nextOrder = Number(
+        result.rows[0].next_sort_order
+    );
+
+    if (
+        !Number.isSafeInteger(nextOrder) ||
+        nextOrder < 0 ||
+        nextOrder > 2147483647
+    ) {
+        throw apiError(
+            409,
+            "Lesson ordering limit reached"
+        );
+    }
+
+    return nextOrder;
+}
+
+// =====================================================
+// UPDATE PARENT COURSE MODIFICATION DETAILS
+// =====================================================
+
+async function touchScormCourse(
+    client,
+    courseId,
+    userId
+) {
+    await client.query(
+        `
+        UPDATE public.scorm_courses
+        SET
+            updated_by = $1,
+            updated_at = NOW()
+        WHERE course_id = $2
+        AND is_deleted = FALSE
+        `,
+        [userId, courseId]
+    );
+}
+
+// =====================================================
+// VALIDATE LESSON ID ARRAY
+// Used during lesson reordering.
+// =====================================================
+
+function validateScormLessonIds(lessonIds) {
+    if (!Array.isArray(lessonIds)) {
+        throw apiError(
+            400,
+            "lesson_ids must be an array"
+        );
+    }
+
+    const ids = lessonIds.map(
+        lessonId => validateUUID(
+            lessonId,
+            "lesson_id"
+        )
+    );
+
+    if (new Set(ids).size !== ids.length) {
+        throw apiError(
+            400,
+            "Duplicate lesson IDs are not allowed"
+        );
+    }
+
+    return ids;
+}
+
+// =====================================================
+// CHECK HISTORICAL LEARNER REFERENCES
+// =====================================================
+
+async function checkScormLessonUsage(
+    client,
+    lessonId
+) {
+    const result = await client.query(
+        `
+        SELECT
+            EXISTS (
+                SELECT 1
+                FROM public.scorm_attempts a
+                WHERE a.last_lesson_id = $1
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.scorm_blocks b
+                    WHERE b.block_id = a.last_block_id
+                    AND b.lesson_id = $1
+                )
+            ) AS has_learner_bookmarks,
+
+            EXISTS (
+                SELECT 1
+                FROM public.scorm_assessment_attempts
+                WHERE lesson_id = $1
+            ) AS has_assessment_attempts,
+
+            EXISTS (
+                SELECT 1
+                FROM public.scorm_responses
+                WHERE lesson_id = $1
+            ) AS has_learner_responses
+        `,
+        [lessonId]
+    );
+
+    return result.rows[0];
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
 // =====================================================
 // 1. CREATE SCORM COURSE
 // POST /courses
@@ -2032,6 +2380,1082 @@ export const deleteScormCourse = async (req, res) => {
             res,
             error,
             "delete SCORM training"
+        );
+    }
+};
+
+
+// =====================================================
+// 7. CREATE SCORM LESSON
+// POST /courses/:courseId/lessons
+// =====================================================
+
+export const createScormLesson = async (req, res) => {
+    try {
+        const actor = getActor(req);
+
+        const courseId = validateUUID(
+            req.params.courseId,
+            "course ID"
+        );
+
+        const body = validateBody(req.body);
+
+        rejectUnknownFields(
+            body,
+            LESSON_EDITABLE_FIELDS
+        );
+
+        const data = getLessonMetadata(
+            body,
+            true
+        );
+
+        const lesson = await withTransaction(
+            async client => {
+
+                // STEP 1: Validate and lock parent course.
+
+                await lockCourse(
+                    client,
+                    actor,
+                    courseId
+                );
+
+                // STEP 2: Determine next lesson position.
+
+                const sortOrder =
+                    await getNextScormLessonOrder(
+                        client,
+                        courseId
+                    );
+
+                // STEP 3: Create lesson.
+
+                const result = await client.query(
+                    `
+                    INSERT INTO public.scorm_lessons (
+                        course_id,
+                        title,
+                        description,
+                        lesson_type,
+                        sort_order,
+                        settings,
+                        estimated_duration_minutes,
+                        is_mandatory
+                    )
+                    VALUES (
+                        $1,
+                        $2,
+                        $3,
+                        $4,
+                        $5,
+                        $6::jsonb,
+                        $7,
+                        $8
+                    )
+                    RETURNING *
+                    `,
+                    [
+                        courseId,
+                        data.title,
+                        data.description ?? null,
+                        data.lesson_type,
+                        sortOrder,
+                        json(data.settings ?? {}),
+                        data.estimated_duration_minutes ?? null,
+                        data.is_mandatory ?? true
+                    ]
+                );
+
+                // STEP 4: Update parent course timestamp.
+
+                await touchScormCourse(
+                    client,
+                    courseId,
+                    actor.userId
+                );
+
+                return result.rows[0];
+            }
+        );
+
+        return res.status(201).json({
+            success: true,
+            message: "SCORM lesson created successfully",
+            data: lesson
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            "create SCORM lesson"
+        );
+    }
+};
+
+
+// =====================================================
+// 8. UPDATE SCORM LESSON
+// PATCH /lessons/:lessonId
+// =====================================================
+
+export const updateScormLesson = async (req, res) => {
+    try {
+        const actor = getActor(req);
+
+        const lessonId = validateUUID(
+            req.params.lessonId,
+            "lesson ID"
+        );
+
+        const body = validateBody(req.body);
+
+        rejectUnknownFields(
+            body,
+            LESSON_EDITABLE_FIELDS
+        );
+
+        const data = getLessonMetadata(body);
+
+        if (!Object.keys(data).length) {
+            throw apiError(
+                400,
+                "No editable fields provided"
+            );
+        }
+
+        const lesson = await withTransaction(
+            async client => {
+
+                // STEP 1: Retrieve authorized lesson.
+
+                const {
+                    course,
+                    lesson: current
+                } = await lockScormLesson(
+                    client,
+                    actor,
+                    lessonId
+                );
+
+                // STEP 2: Validate lesson type change.
+
+                if (
+                    current.lesson_type === "assessment" &&
+                    data.lesson_type === "learning"
+                ) {
+                    const result = await client.query(
+                        `
+                        SELECT
+                            EXISTS (
+                                SELECT 1
+                                FROM public.scorm_questions
+                                WHERE lesson_id = $1
+                            ) AS has_questions,
+
+                            EXISTS (
+                                SELECT 1
+                                FROM public.scorm_assessment_attempts
+                                WHERE lesson_id = $1
+                            ) AS has_assessment_attempts,
+
+                            EXISTS (
+                                SELECT 1
+                                FROM public.scorm_responses
+                                WHERE lesson_id = $1
+                                AND response_type = 'assessment'
+                            ) AS has_assessment_responses
+                        `,
+                        [lessonId]
+                    );
+
+                    const usage = result.rows[0];
+
+                    if (usage.has_questions) {
+                        throw apiError(
+                            409,
+                            "Remove assessment questions before changing lesson type"
+                        );
+                    }
+
+                    if (
+                        usage.has_assessment_attempts ||
+                        usage.has_assessment_responses
+                    ) {
+                        throw apiError(
+                            409,
+                            "Lesson type cannot be changed because historical assessment records exist"
+                        );
+                    }
+                }
+
+                // STEP 3: Prepare dynamic update query.
+
+                const params = [];
+                const fields = [];
+
+                for (
+                    const [key, value]
+                    of Object.entries(data)
+                ) {
+                    const isJson = key === "settings";
+
+                    params.push(
+                        isJson
+                            ? json(value)
+                            : value
+                    );
+
+                    fields.push(
+                        `${key} = $${params.length}` +
+                        (isJson ? "::jsonb" : "")
+                    );
+                }
+
+                fields.push("updated_at = NOW()");
+
+                params.push(lessonId);
+
+                const lessonParam = params.length;
+
+                params.push(course.course_id);
+
+                const courseParam = params.length;
+
+                // STEP 4: Update existing lesson.
+
+                const result = await client.query(
+                    `
+                    UPDATE public.scorm_lessons
+                    SET ${fields.join(", ")}
+                    WHERE lesson_id = $${lessonParam}
+                    AND course_id = $${courseParam}
+                    RETURNING *
+                    `,
+                    params
+                );
+
+                if (!result.rows.length) {
+                    throw apiError(
+                        404,
+                        "SCORM lesson not found"
+                    );
+                }
+
+                // STEP 5: Update parent course timestamp.
+
+                await touchScormCourse(
+                    client,
+                    course.course_id,
+                    actor.userId
+                );
+
+                return result.rows[0];
+            }
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "SCORM lesson updated successfully",
+            data: lesson
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            "update SCORM lesson"
+        );
+    }
+};
+
+
+// =====================================================
+// 9. DELETE SCORM LESSON
+// DELETE /lessons/:lessonId
+// =====================================================
+
+export const deleteScormLesson = async (req, res) => {
+    try {
+        const actor = getActor(req);
+
+        const lessonId = validateUUID(
+            req.params.lessonId,
+            "lesson ID"
+        );
+
+        const result = await withTransaction(
+            async client => {
+
+                // STEP 1: Retrieve authorized lesson.
+
+                const {
+                    course,
+                    lesson
+                } = await lockScormLesson(
+                    client,
+                    actor,
+                    lessonId
+                );
+
+                // STEP 2: Check historical learner usage.
+
+                const usage = await checkScormLessonUsage(
+                    client,
+                    lessonId
+                );
+
+                if (
+                    usage.has_learner_bookmarks ||
+                    usage.has_assessment_attempts ||
+                    usage.has_learner_responses
+                ) {
+                    throw apiError(
+                        409,
+                        "Lesson cannot be deleted because it is referenced by learner records"
+                    );
+                }
+
+                // STEP 3: Delete media relationships.
+                // Actual media assets remain unchanged.
+
+                const deletedAssets = await client.query(
+                    `
+                    DELETE FROM public.scorm_block_assets ba
+                    USING public.scorm_blocks b
+                    WHERE ba.block_id = b.block_id
+                    AND b.lesson_id = $1
+                    `,
+                    [lessonId]
+                );
+
+                // STEP 4: Delete assessment questions.
+
+                const deletedQuestions = await client.query(
+                    `
+                    DELETE FROM public.scorm_questions
+                    WHERE lesson_id = $1
+                    `,
+                    [lessonId]
+                );
+
+                // STEP 5: Delete lesson content blocks.
+
+                const deletedBlocks = await client.query(
+                    `
+                    DELETE FROM public.scorm_blocks
+                    WHERE lesson_id = $1
+                    `,
+                    [lessonId]
+                );
+
+                // STEP 6: Delete lesson record.
+
+                const deletedLesson = await client.query(
+                    `
+                    DELETE FROM public.scorm_lessons
+                    WHERE lesson_id = $1
+                    AND course_id = $2
+                    RETURNING lesson_id
+                    `,
+                    [
+                        lessonId,
+                        course.course_id
+                    ]
+                );
+
+                if (!deletedLesson.rows.length) {
+                    throw apiError(
+                        404,
+                        "SCORM lesson not found"
+                    );
+                }
+
+                // STEP 7: Defer unique ordering constraint
+                // until the transaction completes.
+
+                await client.query(
+                    `
+                    SET CONSTRAINTS
+                        public.uq_scorm_lesson_order
+                    DEFERRED
+                    `
+                );
+
+                // STEP 8: Normalize remaining lesson order.
+                // Example: 0, 1, 3, 4 becomes 0, 1, 2, 3.
+
+                await client.query(
+                    `
+                    WITH ordered_lessons AS (
+                        SELECT
+                            lesson_id,
+                            (
+                                ROW_NUMBER() OVER (
+                                    ORDER BY
+                                        sort_order,
+                                        lesson_id
+                                ) - 1
+                            )::INTEGER AS new_sort_order
+                        FROM public.scorm_lessons
+                        WHERE course_id = $1
+                    )
+                    UPDATE public.scorm_lessons l
+                    SET
+                        sort_order = ol.new_sort_order,
+                        updated_at = NOW()
+                    FROM ordered_lessons ol
+                    WHERE l.lesson_id = ol.lesson_id
+                    AND l.course_id = $1
+                    AND l.sort_order
+                        IS DISTINCT FROM ol.new_sort_order
+                    `,
+                    [course.course_id]
+                );
+
+                // STEP 9: Update parent course timestamp.
+
+                await touchScormCourse(
+                    client,
+                    course.course_id,
+                    actor.userId
+                );
+
+                return {
+                    course_id: course.course_id,
+
+                    lesson_id: lessonId,
+
+                    title: lesson.title,
+
+                    deleted_content: {
+                        lessons: 1,
+
+                        blocks:
+                            deletedBlocks.rowCount,
+
+                        questions:
+                            deletedQuestions.rowCount,
+
+                        asset_relationships:
+                            deletedAssets.rowCount
+                    }
+                };
+            }
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "SCORM lesson deleted successfully",
+            data: result
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            "delete SCORM lesson"
+        );
+    }
+};
+
+// =====================================================
+// 10. DUPLICATE SCORM LESSON
+// POST /lessons/:lessonId/duplicate
+// =====================================================
+
+export const duplicateScormLesson = async (req, res) => {
+    try {
+        const actor = getActor(req);
+
+        const lessonId = validateUUID(
+            req.params.lessonId,
+            "lesson ID"
+        );
+
+        const body = validateBody(
+            req.body ?? {}
+        );
+
+        rejectUnknownFields(
+            body,
+            ["title"]
+        );
+
+        const requestedTitle = has(body, "title")
+            ? validateText(
+                body.title,
+                "title",
+                255
+            )
+            : null;
+
+        const result = await withTransaction(
+            async client => {
+
+                // STEP 1: Retrieve source lesson.
+
+                const {
+                    course,
+                    lesson: source
+                } = await lockScormLesson(
+                    client,
+                    actor,
+                    lessonId
+                );
+
+                // STEP 2: Retrieve source blocks.
+
+                const {
+                    rows: blocks
+                } = await client.query(
+                    `
+                    SELECT *
+                    FROM public.scorm_blocks
+                    WHERE lesson_id = $1
+                    ORDER BY sort_order
+                    `,
+                    [lessonId]
+                );
+
+                // STEP 3: Retrieve source questions.
+
+                const {
+                    rows: questions
+                } = await client.query(
+                    `
+                    SELECT *
+                    FROM public.scorm_questions
+                    WHERE lesson_id = $1
+                    ORDER BY sort_order
+                    `,
+                    [lessonId]
+                );
+
+                // STEP 4: Retrieve media relationships.
+
+                const {
+                    rows: blockAssets
+                } = await client.query(
+                    `
+                    SELECT ba.*
+                    FROM public.scorm_block_assets ba
+                    JOIN public.scorm_blocks b
+                        ON b.block_id = ba.block_id
+                    WHERE b.lesson_id = $1
+                    ORDER BY
+                        ba.block_id,
+                        ba.usage_role,
+                        ba.sort_order
+                    `,
+                    [lessonId]
+                );
+
+                // STEP 5: Validate media ownership.
+
+                await validateAssets(
+                    client,
+
+                    blockAssets.map(
+                        asset => asset.asset_id
+                    ),
+
+                    course.company_id
+                );
+
+                // STEP 6: Generate new identifiers.
+
+                const newLessonId = randomUUID();
+
+                const idMap = new Map([
+                    [
+                        source.lesson_id,
+                        newLessonId
+                    ]
+                ]);
+
+                for (const block of blocks) {
+                    idMap.set(
+                        block.block_id,
+                        randomUUID()
+                    );
+                }
+
+                for (const question of questions) {
+                    idMap.set(
+                        question.question_id,
+                        randomUUID()
+                    );
+                }
+
+                for (const asset of blockAssets) {
+                    idMap.set(
+                        asset.block_asset_id,
+                        randomUUID()
+                    );
+                }
+
+                // Helper to remap references inside JSON.
+
+                const copyJson = value =>
+                    json(
+                        remapReferences(
+                            value,
+                            idMap
+                        )
+                    );
+
+                // STEP 7: Determine new lesson position.
+
+                const sortOrder =
+                    await getNextScormLessonOrder(
+                        client,
+                        course.course_id
+                    );
+
+                // STEP 8: Generate duplicated title.
+
+                const newTitle =
+                    requestedTitle ??
+                    `${Array.from(source.title)
+                        .slice(0, 248)
+                        .join("")} (Copy)`;
+
+                // STEP 9: Create duplicated lesson.
+
+                const lessonResult = await client.query(
+                    `
+                    INSERT INTO public.scorm_lessons (
+                        lesson_id,
+                        course_id,
+                        title,
+                        description,
+                        lesson_type,
+                        sort_order,
+                        settings,
+                        estimated_duration_minutes,
+                        is_mandatory
+                    )
+                    VALUES (
+                        $1,
+                        $2,
+                        $3,
+                        $4,
+                        $5,
+                        $6,
+                        $7::jsonb,
+                        $8,
+                        $9
+                    )
+                    RETURNING *
+                    `,
+                    [
+                        newLessonId,
+
+                        course.course_id,
+
+                        newTitle,
+
+                        source.description,
+
+                        source.lesson_type,
+
+                        sortOrder,
+
+                        copyJson(source.settings),
+
+                        source.estimated_duration_minutes,
+
+                        source.is_mandatory
+                    ]
+                );
+
+                // STEP 10: Duplicate all content blocks.
+
+                for (const block of blocks) {
+                    await client.query(
+                        `
+                        INSERT INTO public.scorm_blocks (
+                            block_id,
+                            lesson_id,
+                            block_type,
+                            block_variant,
+                            schema_version,
+                            sort_order,
+                            content,
+                            settings,
+                            styles,
+                            is_mandatory
+                        )
+                        VALUES (
+                            $1,
+                            $2,
+                            $3,
+                            $4,
+                            $5,
+                            $6,
+                            $7::jsonb,
+                            $8::jsonb,
+                            $9::jsonb,
+                            $10
+                        )
+                        `,
+                        [
+                            idMap.get(block.block_id),
+
+                            newLessonId,
+
+                            block.block_type,
+
+                            block.block_variant,
+
+                            block.schema_version,
+
+                            block.sort_order,
+
+                            copyJson(block.content),
+
+                            copyJson(block.settings),
+
+                            copyJson(block.styles),
+
+                            block.is_mandatory
+                        ]
+                    );
+                }
+
+                // STEP 11: Duplicate assessment questions.
+
+                for (const question of questions) {
+                    await client.query(
+                        `
+                        INSERT INTO public.scorm_questions (
+                            question_id,
+                            lesson_id,
+                            question_type,
+                            question_text,
+                            options,
+                            correct_answer,
+                            correct_feedback,
+                            incorrect_feedback,
+                            marks,
+                            sort_order,
+                            settings
+                        )
+                        VALUES (
+                            $1,
+                            $2,
+                            $3,
+                            $4,
+                            $5::jsonb,
+                            $6::jsonb,
+                            $7,
+                            $8,
+                            $9,
+                            $10,
+                            $11::jsonb
+                        )
+                        `,
+                        [
+                            idMap.get(
+                                question.question_id
+                            ),
+
+                            newLessonId,
+
+                            question.question_type,
+
+                            question.question_text,
+
+                            copyJson(
+                                question.options
+                            ),
+
+                            copyJson(
+                                question.correct_answer
+                            ),
+
+                            question.correct_feedback,
+
+                            question.incorrect_feedback,
+
+                            question.marks,
+
+                            question.sort_order,
+
+                            copyJson(
+                                question.settings
+                            )
+                        ]
+                    );
+                }
+
+                // STEP 12: Duplicate media relationships.
+                // Reuse the original asset IDs.
+
+                for (const asset of blockAssets) {
+                    await client.query(
+                        `
+                        INSERT INTO public.scorm_block_assets (
+                            block_asset_id,
+                            block_id,
+                            asset_id,
+                            usage_role,
+                            sort_order
+                        )
+                        VALUES (
+                            $1,
+                            $2,
+                            $3,
+                            $4,
+                            $5
+                        )
+                        `,
+                        [
+                            idMap.get(
+                                asset.block_asset_id
+                            ),
+
+                            idMap.get(
+                                asset.block_id
+                            ),
+
+                            asset.asset_id,
+
+                            asset.usage_role,
+
+                            asset.sort_order
+                        ]
+                    );
+                }
+
+                // STEP 13: Update parent course timestamp.
+
+                await touchScormCourse(
+                    client,
+                    course.course_id,
+                    actor.userId
+                );
+
+                // Learner attempts and responses
+                // are intentionally not duplicated.
+
+                return {
+                    lesson: lessonResult.rows[0],
+
+                    source_lesson_id: lessonId,
+
+                    duplicated_content: {
+                        blocks: blocks.length,
+
+                        questions: questions.length,
+
+                        asset_relationships:
+                            blockAssets.length
+                    }
+                };
+            }
+        );
+
+        return res.status(201).json({
+            success: true,
+            message: "SCORM lesson duplicated successfully",
+            data: result
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            "duplicate SCORM lesson"
+        );
+    }
+};
+
+// =====================================================
+// 11. REORDER SCORM LESSONS
+// PATCH /courses/:courseId/lessons/reorder
+// =====================================================
+
+export const reorderScormLessons = async (req, res) => {
+    try {
+        const actor = getActor(req);
+
+        const courseId = validateUUID(
+            req.params.courseId,
+            "course ID"
+        );
+
+        const body = validateBody(req.body);
+
+        rejectUnknownFields(
+            body,
+            ["lesson_ids"]
+        );
+
+        const lessonIds = validateScormLessonIds(
+            body.lesson_ids
+        );
+
+        const result = await withTransaction(
+            async client => {
+
+                // STEP 1: Lock authorized parent course.
+
+                await lockCourse(
+                    client,
+                    actor,
+                    courseId
+                );
+
+                // STEP 2: Retrieve existing lesson IDs.
+
+                const existingResult = await client.query(
+                    `
+                    SELECT
+                        lesson_id,
+                        sort_order
+                    FROM public.scorm_lessons
+                    WHERE course_id = $1
+                    ORDER BY sort_order
+                    FOR UPDATE
+                    `,
+                    [courseId]
+                );
+
+                const existingIds = new Set(
+                    existingResult.rows.map(
+                        lesson => lesson.lesson_id
+                    )
+                );
+
+                // STEP 3: Ensure all lessons are included.
+
+                if (
+                    lessonIds.length !== existingIds.size
+                ) {
+                    throw apiError(
+                        400,
+                        "lesson_ids must contain all lessons in the course"
+                    );
+                }
+
+                // STEP 4: Validate lesson ownership.
+
+                for (const lessonId of lessonIds) {
+                    if (!existingIds.has(lessonId)) {
+                        throw apiError(
+                            400,
+                            "One or more lessons do not belong to this course"
+                        );
+                    }
+                }
+
+                // Handle an empty course.
+
+                if (!lessonIds.length) {
+                    return {
+                        course_id: courseId,
+                        total_lessons: 0,
+                        lessons: []
+                    };
+                }
+
+                // STEP 5: Defer unique ordering constraint.
+                //
+                // Prevent temporary conflicts when two
+                // lessons exchange sort_order values.
+
+                await client.query(
+                    `
+                    SET CONSTRAINTS
+                        public.uq_scorm_lesson_order
+                    DEFERRED
+                    `
+                );
+
+                // STEP 6: Update all lesson positions
+                // using a single SQL query.
+
+                await client.query(
+                    `
+                    WITH new_order AS (
+                        SELECT
+                            item.lesson_id,
+                            (
+                                item.position - 1
+                            )::INTEGER AS sort_order
+                        FROM unnest($1::UUID[])
+                        WITH ORDINALITY
+                        AS item(lesson_id, position)
+                    )
+                    UPDATE public.scorm_lessons l
+                    SET
+                        sort_order = n.sort_order,
+                        updated_at = NOW()
+                    FROM new_order n
+                    WHERE l.lesson_id = n.lesson_id
+                    AND l.course_id = $2
+                    AND l.sort_order
+                        IS DISTINCT FROM n.sort_order
+                    `,
+                    [
+                        lessonIds,
+                        courseId
+                    ]
+                );
+
+                // STEP 7: Update course timestamp.
+
+                await touchScormCourse(
+                    client,
+                    courseId,
+                    actor.userId
+                );
+
+                // STEP 8: Retrieve updated lesson order.
+
+                const updatedResult = await client.query(
+                    `
+                    SELECT
+                        lesson_id,
+                        course_id,
+                        title,
+                        lesson_type,
+                        sort_order,
+                        is_mandatory
+                    FROM public.scorm_lessons
+                    WHERE course_id = $1
+                    ORDER BY sort_order
+                    `,
+                    [courseId]
+                );
+
+                return {
+                    course_id: courseId,
+
+                    total_lessons:
+                        updatedResult.rows.length,
+
+                    lessons:
+                        updatedResult.rows
+                };
+            }
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "SCORM lessons reordered successfully",
+            data: result
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            "reorder SCORM lessons"
         );
     }
 };
