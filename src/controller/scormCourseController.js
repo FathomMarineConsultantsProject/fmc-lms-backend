@@ -1,6 +1,10 @@
 import { db } from "../db.js";
 import { randomUUID } from "node:crypto";
 
+// =====================================================
+// CONSTANTS
+// =====================================================
+
 const SUPERADMIN = 1;
 const ADMIN = 2;
 
@@ -60,13 +64,21 @@ function validateUUID(value, fieldName) {
     return value.toLowerCase();
 }
 
-function validateText(value, field, maxLength, nullable = false) {
+function validateText(
+    value,
+    field,
+    maxLength,
+    nullable = false
+) {
     if (value === null && nullable) {
         return null;
     }
 
     if (typeof value !== "string") {
-        throw apiError(400, `${field} must be a string`);
+        throw apiError(
+            400,
+            `${field} must be a string`
+        );
     }
 
     const result = value.trim();
@@ -86,7 +98,11 @@ function validateText(value, field, maxLength, nullable = false) {
 }
 
 function validateBody(body) {
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
+    if (
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body)
+    ) {
         throw apiError(400, "Invalid request body");
     }
 
@@ -110,14 +126,24 @@ function getActor(req) {
     }
 
     const companyId = req.user?.company_id
-        ? validateUUID(req.user.company_id, "company ID")
+        ? validateUUID(
+            req.user.company_id,
+            "company ID"
+        )
         : null;
 
     if (roleId === ADMIN && !companyId) {
-        throw apiError(403, "User has no assigned company");
+        throw apiError(
+            403,
+            "User has no assigned company"
+        );
     }
 
-    return { userId, roleId, companyId };
+    return {
+        userId,
+        roleId,
+        companyId
+    };
 }
 
 // =====================================================
@@ -135,11 +161,19 @@ function addCourseScope(actor, params, alias = "c") {
 }
 
 function resolveCompany(actor, body) {
+    // Superadmin can create global or company training.
+
     if (actor.roleId === SUPERADMIN) {
         return body.company_id == null
             ? null
-            : validateUUID(body.company_id, "company_id");
+            : validateUUID(
+                body.company_id,
+                "company_id"
+            );
     }
+
+    // Company admin can only create training
+    // for their own company.
 
     if (has(body, "company_id")) {
         const requestedCompany = validateUUID(
@@ -173,14 +207,20 @@ async function withTransaction(callback) {
         await client.query("COMMIT");
 
         return result;
+
     } catch (error) {
         try {
             await client.query("ROLLBACK");
+
         } catch (rollbackError) {
-            console.error("SCORM rollback failed:", rollbackError);
+            console.error(
+                "SCORM rollback failed:",
+                rollbackError
+            );
         }
 
         throw error;
+
     } finally {
         client.release();
     }
@@ -191,20 +231,27 @@ async function withTransaction(callback) {
 // =====================================================
 
 async function validateCompany(client, companyId) {
+    // NULL company_id represents global training.
+
     if (!companyId) {
         return;
     }
 
     const result = await client.query(
-        `SELECT company_id
-         FROM public.company
-         WHERE company_id = $1
-           AND is_active = TRUE`,
+        `
+        SELECT company_id
+        FROM public.company
+        WHERE company_id = $1
+        AND is_active = TRUE
+        `,
         [companyId]
     );
 
     if (!result.rows.length) {
-        throw apiError(400, "Company not found or inactive");
+        throw apiError(
+            400,
+            "Company not found or inactive"
+        );
     }
 }
 
@@ -212,23 +259,31 @@ async function validateCompany(client, companyId) {
 // VALIDATE MEDIA OWNERSHIP
 // =====================================================
 
-async function validateAssets(client, assetIds, companyId) {
-    const ids = [...new Set(assetIds.filter(Boolean))];
+async function validateAssets(
+    client,
+    assetIds,
+    companyId
+) {
+    const ids = [
+        ...new Set(assetIds.filter(Boolean))
+    ];
 
     if (!ids.length) {
         return;
     }
 
     const result = await client.query(
-        `SELECT asset_id
-         FROM public.scorm_assets
-         WHERE asset_id = ANY($1::uuid[])
-           AND status = 'ready'
-           AND (
-               company_id IS NULL
-               OR company_id = $2::uuid
-           )
-         FOR SHARE`,
+        `
+        SELECT asset_id
+        FROM public.scorm_assets
+        WHERE asset_id = ANY($1::uuid[])
+        AND status = 'ready'
+        AND (
+            company_id IS NULL
+            OR company_id = $2::uuid
+        )
+        FOR SHARE
+        `,
         [ids, companyId]
     );
 
@@ -240,23 +295,85 @@ async function validateAssets(client, assetIds, companyId) {
     }
 }
 
-async function validateCoverAsset(client, assetId, companyId) {
+// =====================================================
+// VALIDATE COVER IMAGE
+// =====================================================
+
+async function validateCoverAsset(
+    client,
+    assetId,
+    companyId
+) {
     if (!assetId) {
         return;
     }
 
-    await validateAssets(client, [assetId], companyId);
+    await validateAssets(
+        client,
+        [assetId],
+        companyId
+    );
 
     const result = await client.query(
-        `SELECT asset_id
-         FROM public.scorm_assets
-         WHERE asset_id = $1
-           AND asset_type = 'image'`,
+        `
+        SELECT asset_id
+        FROM public.scorm_assets
+        WHERE asset_id = $1
+        AND asset_type = 'image'
+        `,
         [assetId]
     );
 
     if (!result.rows.length) {
-        throw apiError(400, "Cover asset must be an image");
+        throw apiError(
+            400,
+            "Cover asset must be an image"
+        );
+    }
+}
+
+// =====================================================
+// EDITABLE COURSE FIELDS
+// =====================================================
+
+const EDITABLE_FIELDS = [
+    "title",
+    "description",
+    "category",
+    "learning_objectives",
+    "target_audience",
+    "language",
+    "estimated_duration_minutes",
+    "cover_asset_id",
+    "theme_config",
+    "navigation_config",
+    "completion_config"
+];
+
+// Fields stored as JSONB in PostgreSQL.
+
+const JSON_FIELDS = new Set([
+    "learning_objectives",
+    "target_audience",
+    "theme_config",
+    "navigation_config",
+    "completion_config"
+]);
+
+// =====================================================
+// REJECT UNSUPPORTED REQUEST FIELDS
+// =====================================================
+
+function rejectUnknownFields(body, allowedFields) {
+    const invalid = Object.keys(body).filter(
+        key => !allowedFields.includes(key)
+    );
+
+    if (invalid.length) {
+        throw apiError(
+            400,
+            `Unsupported fields: ${invalid.join(", ")}`
+        );
     }
 }
 
@@ -267,9 +384,17 @@ async function validateCoverAsset(client, assetId, companyId) {
 function getCourseMetadata(body, isCreate = false) {
     const data = {};
 
+    // TITLE
+
     if (isCreate || has(body, "title")) {
-        data.title = validateText(body.title, "title", 255);
+        data.title = validateText(
+            body.title,
+            "title",
+            255
+        );
     }
+
+    // DESCRIPTION
 
     if (has(body, "description")) {
         data.description = validateText(
@@ -280,6 +405,8 @@ function getCourseMetadata(body, isCreate = false) {
         );
     }
 
+    // CATEGORY
+
     if (has(body, "category")) {
         data.category = validateText(
             body.category,
@@ -288,6 +415,8 @@ function getCourseMetadata(body, isCreate = false) {
             true
         );
     }
+
+    // LEARNING OBJECTIVES AND TARGET AUDIENCE
 
     for (const field of [
         "learning_objectives",
@@ -310,6 +439,8 @@ function getCourseMetadata(body, isCreate = false) {
         }
     }
 
+    // LANGUAGE
+
     if (has(body, "language")) {
         data.language = validateText(
             body.language,
@@ -318,8 +449,11 @@ function getCourseMetadata(body, isCreate = false) {
         );
     }
 
+    // ESTIMATED DURATION
+
     if (has(body, "estimated_duration_minutes")) {
-        const duration = body.estimated_duration_minutes;
+        const duration =
+            body.estimated_duration_minutes;
 
         if (
             duration !== null &&
@@ -338,10 +472,41 @@ function getCourseMetadata(body, isCreate = false) {
         data.estimated_duration_minutes = duration;
     }
 
+    // COVER ASSET
+
     if (has(body, "cover_asset_id")) {
-        data.cover_asset_id = body.cover_asset_id === null
-            ? null
-            : validateUUID(body.cover_asset_id, "cover_asset_id");
+        data.cover_asset_id =
+            body.cover_asset_id === null
+                ? null
+                : validateUUID(
+                    body.cover_asset_id,
+                    "cover_asset_id"
+                );
+    }
+
+    // TRAINING CONFIGURATIONS
+
+    for (const field of [
+        "theme_config",
+        "navigation_config",
+        "completion_config"
+    ]) {
+        if (has(body, field)) {
+            const value = body[field];
+
+            if (
+                !value ||
+                typeof value !== "object" ||
+                Array.isArray(value)
+            ) {
+                throw apiError(
+                    400,
+                    `${field} must be a JSON object`
+                );
+            }
+
+            data[field] = value;
+        }
     }
 
     return data;
@@ -351,21 +516,38 @@ function getCourseMetadata(body, isCreate = false) {
 // GET AND LOCK AUTHORIZED COURSE
 // =====================================================
 
-async function lockCourse(client, actor, courseId) {
+async function lockCourse(
+    client,
+    actor,
+    courseId,
+    { includeDeleted = false } = {}
+) {
     const params = [courseId];
-    const scope = addCourseScope(actor, params);
+
+    const scope = addCourseScope(
+        actor,
+        params
+    );
 
     const result = await client.query(
-        `SELECT c.*
-         FROM public.scorm_courses c
-         WHERE c.course_id = $1
-           AND ${scope}
-         FOR UPDATE OF c`,
+        `
+        SELECT c.*
+        FROM public.scorm_courses c
+        WHERE c.course_id = $1
+        AND ${scope}
+        ${includeDeleted
+            ? ""
+            : "AND c.is_deleted = FALSE"}
+        FOR UPDATE OF c
+        `,
         params
     );
 
     if (!result.rows.length) {
-        throw apiError(404, "SCORM training not found");
+        throw apiError(
+            404,
+            "SCORM training not found"
+        );
     }
 
     return result.rows[0];
@@ -376,9 +558,13 @@ async function lockCourse(client, actor, courseId) {
 // =====================================================
 
 function remapReferences(value, idMap) {
+    // Replace matching UUID string values.
+
     if (typeof value === "string") {
         return idMap.get(value.toLowerCase()) ?? value;
     }
+
+    // Process arrays recursively.
 
     if (Array.isArray(value)) {
         return value.map(
@@ -386,12 +572,16 @@ function remapReferences(value, idMap) {
         );
     }
 
+    // Process object keys and values recursively.
+
     if (value !== null && typeof value === "object") {
         return Object.fromEntries(
-            Object.entries(value).map(([key, item]) => [
-                idMap.get(key.toLowerCase()) ?? key,
-                remapReferences(item, idMap)
-            ])
+            Object.entries(value).map(
+                ([key, item]) => [
+                    idMap.get(key.toLowerCase()) ?? key,
+                    remapReferences(item, idMap)
+                ]
+            )
         );
     }
 
@@ -399,7 +589,81 @@ function remapReferences(value, idMap) {
 }
 
 // =====================================================
+// REUSABLE COURSE INSERTION HELPER
+// =====================================================
+
+async function insertCourse(
+    client,
+    data,
+    companyId,
+    userId,
+    courseId = randomUUID()
+) {
+    const result = await client.query(
+        `
+        INSERT INTO public.scorm_courses (
+            course_id,
+            company_id,
+            title,
+            description,
+            category,
+            learning_objectives,
+            target_audience,
+            language,
+            estimated_duration_minutes,
+            cover_asset_id,
+            theme_config,
+            navigation_config,
+            completion_config,
+            schema_version,
+            created_by,
+            updated_by
+        )
+        VALUES (
+            $1,
+            $2,
+            $3,
+            $4,
+            $5,
+            $6::jsonb,
+            $7::jsonb,
+            $8,
+            $9,
+            $10,
+            $11::jsonb,
+            $12::jsonb,
+            $13::jsonb,
+            $14,
+            $15,
+            $15
+        )
+        RETURNING *
+        `,
+        [
+            courseId,
+            companyId,
+            data.title,
+            data.description ?? null,
+            data.category ?? null,
+            json(data.learning_objectives ?? []),
+            json(data.target_audience ?? []),
+            data.language ?? "en",
+            data.estimated_duration_minutes ?? null,
+            data.cover_asset_id ?? null,
+            json(data.theme_config ?? {}),
+            json(data.navigation_config ?? {}),
+            json(data.completion_config ?? {}),
+            data.schema_version ?? 1,
+            userId
+        ]
+    );
+
+    return result.rows[0];
+}
+
+// =====================================================
 // COMMON COURSE SUMMARY QUERY
+// Used for training listing.
 // =====================================================
 
 const COURSE_SUMMARY_SQL = `
@@ -407,64 +671,44 @@ const COURSE_SUMMARY_SQL = `
         c.*,
 
         co.company_name,
+
         u.full_name AS created_by_name,
 
-        pv.version_number AS published_version_number,
-
-        d.version_id AS draft_version_id,
-        d.version_number AS draft_version_number,
-        d.status AS draft_status,
-        d.revision AS draft_revision,
-
-        COALESCE(
-            d.version_id,
-            c.current_version_id
-        ) AS display_version_id,
-
-        COALESCE(
-            d.version_number,
-            pv.version_number
-        ) AS display_version_number,
-
         (
-            SELECT COUNT(*)::integer
+            SELECT COUNT(*)::INTEGER
             FROM public.scorm_lessons l
-            WHERE l.version_id = COALESCE(
-                d.version_id,
-                c.current_version_id
-            )
+            WHERE l.course_id = c.course_id
             AND l.lesson_type = 'learning'
         ) AS total_lessons,
 
         (
-            SELECT COUNT(*)::integer
+            SELECT COUNT(*)::INTEGER
+            FROM public.scorm_lessons l
+            WHERE l.course_id = c.course_id
+            AND l.lesson_type = 'assessment'
+        ) AS total_assessments,
+
+        (
+            SELECT COUNT(*)::INTEGER
             FROM public.scorm_blocks b
             JOIN public.scorm_lessons l
                 ON l.lesson_id = b.lesson_id
-            WHERE l.version_id = COALESCE(
-                d.version_id,
-                c.current_version_id
-            )
+            WHERE l.course_id = c.course_id
         ) AS total_blocks,
 
         (
-            SELECT COUNT(*)::integer
+            SELECT COUNT(*)::INTEGER
             FROM public.scorm_questions q
             JOIN public.scorm_lessons l
                 ON l.lesson_id = q.lesson_id
-            WHERE l.version_id = COALESCE(
-                d.version_id,
-                c.current_version_id
-            )
+            WHERE l.course_id = c.course_id
         ) AS total_questions,
 
         (
-            SELECT COUNT(*)::integer
+            SELECT COUNT(*)::INTEGER
             FROM public.scorm_packages p
-            JOIN public.scorm_versions v
-                ON v.version_id = p.version_id
-            WHERE v.course_id = c.course_id
-              AND p.validation_status = 'valid'
+            WHERE p.course_id = c.course_id
+            AND p.validation_status = 'valid'
         ) AS total_packages
 
     FROM public.scorm_courses c
@@ -474,129 +718,334 @@ const COURSE_SUMMARY_SQL = `
 
     LEFT JOIN public.users u
         ON u.user_id = c.created_by
-
-    LEFT JOIN public.scorm_versions pv
-        ON pv.version_id = c.current_version_id
-
-    LEFT JOIN LATERAL (
-        SELECT
-            version_id,
-            version_number,
-            revision,
-            status
-        FROM public.scorm_versions
-        WHERE course_id = c.course_id
-          AND status IN ('draft', 'in_review')
-        ORDER BY version_number DESC
-        LIMIT 1
-    ) d ON TRUE
 `;
+
+// =====================================================
+// COMPLETE COURSE CONTENT QUERY
+// Used for opening the training editor.
+//
+// AUTHORING ONLY:
+// Includes correct assessment answers.
+// Do not expose through learner-facing APIs.
+// =====================================================
+
+const COURSE_DETAIL_SQL = `
+    SELECT
+        c.*,
+
+        co.company_name,
+
+        u.full_name AS created_by_name,
+
+        COALESCE(
+            (
+                SELECT jsonb_agg(
+
+                    to_jsonb(l) ||
+
+                    jsonb_build_object(
+
+                        'blocks',
+
+                        COALESCE(
+                            (
+                                SELECT jsonb_agg(
+
+                                    to_jsonb(b) ||
+
+                                    jsonb_build_object(
+
+                                        'assets',
+
+                                        COALESCE(
+                                            (
+                                                SELECT jsonb_agg(
+
+                                                    jsonb_build_object(
+
+                                                        'block_asset_id',
+                                                        ba.block_asset_id,
+
+                                                        'asset_id',
+                                                        ba.asset_id,
+
+                                                        'usage_role',
+                                                        ba.usage_role,
+
+                                                        'sort_order',
+                                                        ba.sort_order,
+
+                                                        'asset_type',
+                                                        a.asset_type,
+
+                                                        'original_filename',
+                                                        a.original_filename,
+
+                                                        'mime_type',
+                                                        a.mime_type,
+
+                                                        'file_size_bytes',
+                                                        a.file_size_bytes,
+
+                                                        'metadata',
+                                                        a.metadata,
+
+                                                        'status',
+                                                        a.status
+
+                                                    )
+
+                                                    ORDER BY
+                                                        ba.usage_role,
+                                                        ba.sort_order,
+                                                        ba.block_asset_id
+
+                                                )
+
+                                                FROM public.scorm_block_assets ba
+
+                                                JOIN public.scorm_assets a
+                                                    ON a.asset_id = ba.asset_id
+
+                                                WHERE ba.block_id = b.block_id
+
+                                                AND (
+                                                    a.company_id IS NULL
+                                                    OR
+                                                    a.company_id = c.company_id
+                                                )
+                                            ),
+
+                                            '[]'::jsonb
+                                        )
+                                    )
+
+                                    ORDER BY
+                                        b.sort_order,
+                                        b.block_id
+                                )
+
+                                FROM public.scorm_blocks b
+
+                                WHERE b.lesson_id = l.lesson_id
+                            ),
+
+                            '[]'::jsonb
+                        ),
+
+                        'questions',
+
+                        COALESCE(
+                            (
+                                SELECT jsonb_agg(
+
+                                    to_jsonb(q)
+
+                                    ORDER BY
+                                        q.sort_order,
+                                        q.question_id
+                                )
+
+                                FROM public.scorm_questions q
+
+                                WHERE q.lesson_id = l.lesson_id
+                            ),
+
+                            '[]'::jsonb
+                        )
+                    )
+
+                    ORDER BY
+                        l.sort_order,
+                        l.lesson_id
+                )
+
+                FROM public.scorm_lessons l
+
+                WHERE l.course_id = c.course_id
+            ),
+
+            '[]'::jsonb
+
+        ) AS lessons,
+
+        COALESCE(
+            (
+                SELECT jsonb_agg(
+
+                    jsonb_build_object(
+
+                        'package_id',
+                        p.package_id,
+
+                        'package_filename',
+                        p.package_filename,
+
+                        'scorm_standard',
+                        p.scorm_standard,
+
+                        'player_version',
+                        p.player_version,
+
+                        'package_size_bytes',
+                        p.package_size_bytes,
+
+                        'validation_status',
+                        p.validation_status,
+
+                        'generated_at',
+                        p.generated_at,
+
+                        'generated_by',
+                        p.generated_by
+                    )
+
+                    ORDER BY
+                        p.generated_at DESC,
+                        p.package_id
+                )
+
+                FROM public.scorm_packages p
+
+                WHERE p.course_id = c.course_id
+            ),
+
+            '[]'::jsonb
+
+        ) AS packages
+
+    FROM public.scorm_courses c
+
+    LEFT JOIN public.company co
+        ON co.company_id = c.company_id
+
+    LEFT JOIN public.users u
+        ON u.user_id = c.created_by
+`;
+
+// =====================================================
+// BUILD COMPLETE COURSE SUMMARY
+// =====================================================
+
+function buildCourseSummary(lessons, packages) {
+    const summary = {
+        total_lessons: 0,
+        total_assessments: 0,
+        total_blocks: 0,
+        total_questions: 0,
+        total_asset_relationships: 0,
+
+        total_packages: packages.filter(
+            p => p.validation_status === "valid"
+        ).length,
+
+        total_generated_packages: packages.length
+    };
+
+    for (const lesson of lessons) {
+        if (lesson.lesson_type === "learning") {
+            summary.total_lessons++;
+        }
+
+        if (lesson.lesson_type === "assessment") {
+            summary.total_assessments++;
+        }
+
+        summary.total_blocks +=
+            lesson.blocks.length;
+
+        summary.total_questions +=
+            lesson.questions.length;
+
+        for (const block of lesson.blocks) {
+            summary.total_asset_relationships +=
+                block.assets.length;
+        }
+    }
+
+    return summary;
+}
+
 // =====================================================
 // 1. CREATE SCORM COURSE
+// POST /courses
 // =====================================================
 
 export const createScormCourse = async (req, res) => {
     try {
         const actor = getActor(req);
+
         const body = validateBody(req.body);
 
-        const companyId = resolveCompany(actor, body);
-        const data = getCourseMetadata(body, true);
+        rejectUnknownFields(
+            body,
+            [...EDITABLE_FIELDS, "company_id"]
+        );
 
-        const result = await withTransaction(async client => {
-            await validateCompany(client, companyId);
+        // Determine company ownership.
 
-            await validateCoverAsset(
-                client,
-                data.cover_asset_id,
-                companyId
-            );
+        const companyId = resolveCompany(
+            actor,
+            body
+        );
 
-            // STEP 1: Create course master record
+        // Validate course information.
 
-            const courseResult = await client.query(
-                `INSERT INTO public.scorm_courses (
-                    company_id,
-                    title,
-                    description,
-                    category,
-                    learning_objectives,
-                    target_audience,
-                    language,
-                    estimated_duration_minutes,
-                    cover_asset_id,
-                    status,
-                    created_by,
-                    updated_by
-                )
-                VALUES (
-                    $1, $2, $3, $4,
-                    $5::jsonb, $6::jsonb,
-                    $7, $8, $9, 'draft',
-                    $10, $10
-                )
-                RETURNING *`,
-                [
+        const data = getCourseMetadata(
+            body,
+            true
+        );
+
+        const course = await withTransaction(
+            async client => {
+
+                // Validate company.
+
+                await validateCompany(
+                    client,
+                    companyId
+                );
+
+                // Validate optional cover image.
+
+                await validateCoverAsset(
+                    client,
+                    data.cover_asset_id,
+                    companyId
+                );
+
+                // Create only the course record.
+
+                return insertCourse(
+                    client,
+                    data,
                     companyId,
-                    data.title,
-                    data.description ?? null,
-                    data.category ?? null,
-                    json(data.learning_objectives ?? []),
-                    json(data.target_audience ?? []),
-                    data.language ?? "en",
-                    data.estimated_duration_minutes ?? null,
-                    data.cover_asset_id ?? null,
                     actor.userId
-                ]
-            );
-
-            const course = courseResult.rows[0];
-
-            // STEP 2: Create initial draft version
-
-            const versionResult = await client.query(
-                `INSERT INTO public.scorm_versions (
-                    course_id,
-                    version_number,
-                    revision,
-                    schema_version,
-                    status,
-                    theme_config,
-                    navigation_config,
-                    completion_config,
-                    created_by,
-                    updated_by
-                )
-                VALUES (
-                    $1, 1, 1, 1, 'draft',
-                    '{}'::jsonb,
-                    '{}'::jsonb,
-                    '{}'::jsonb,
-                    $2, $2
-                )
-                RETURNING *`,
-                [course.course_id, actor.userId]
-            );
-
-            return {
-                course,
-                draft_version: versionResult.rows[0]
-            };
-        });
+                );
+            }
+        );
 
         return res.status(201).json({
             success: true,
             message: "SCORM training created successfully",
-            data: result
+
+            data: {
+                course
+            }
         });
 
     } catch (error) {
-        return handleError(res, error, "create SCORM training");
+        return handleError(
+            res,
+            error,
+            "create SCORM training"
+        );
     }
 };
 
 // =====================================================
 // 2. GET ALL SCORM COURSES
+// GET /courses
 // =====================================================
 
 export const getScormCourses = async (req, res) => {
@@ -605,13 +1054,19 @@ export const getScormCourses = async (req, res) => {
 
         const {
             search,
-            status,
             category,
             company_id
         } = req.query;
 
-        const page = Number(req.query.page ?? 1);
-        const limit = Number(req.query.limit ?? 20);
+        // PAGINATION
+
+        const page = Number(
+            req.query.page ?? 1
+        );
+
+        const limit = Number(
+            req.query.limit ?? 20
+        );
 
         if (
             !Number.isSafeInteger(page) ||
@@ -619,36 +1074,31 @@ export const getScormCourses = async (req, res) => {
             !Number.isInteger(limit) ||
             limit < 1 ||
             limit > 100 ||
-            !Number.isSafeInteger((page - 1) * limit)
+            !Number.isSafeInteger(
+                (page - 1) * limit
+            )
         ) {
-            throw apiError(400, "Invalid pagination parameters");
+            throw apiError(
+                400,
+                "Invalid pagination parameters"
+            );
+        }
+
+        // Reject old lifecycle filter.
+
+        if (has(req.query, "status")) {
+            throw apiError(
+                400,
+                "Training status filter is no longer supported"
+            );
         }
 
         const params = [];
+
         const conditions = [
+            "c.is_deleted = FALSE",
             addCourseScope(actor, params)
         ];
-
-        // STATUS FILTER
-
-        if (status) {
-            if (
-                !["draft", "published", "archived", "all"]
-                    .includes(status)
-            ) {
-                throw apiError(400, "Invalid training status");
-            }
-
-            if (status !== "all") {
-                params.push(status);
-
-                conditions.push(
-                    `c.status = $${params.length}`
-                );
-            }
-        } else {
-            conditions.push("c.status <> 'archived'");
-        }
 
         // SEARCH FILTER
 
@@ -661,20 +1111,28 @@ export const getScormCourses = async (req, res) => {
 
             params.push(`%${keyword}%`);
 
-            conditions.push(`
+            const p = `$${params.length}`;
+
+            conditions.push(
+                `
                 (
-                    c.title ILIKE $${params.length}
-                    OR c.description ILIKE $${params.length}
-                    OR c.category ILIKE $${params.length}
+                    c.title ILIKE ${p}
+                    OR c.description ILIKE ${p}
+                    OR c.category ILIKE ${p}
                 )
-            `);
+                `
+            );
         }
 
         // CATEGORY FILTER
 
         if (category) {
             params.push(
-                validateText(category, "category", 150)
+                validateText(
+                    category,
+                    "category",
+                    150
+                )
             );
 
             conditions.push(
@@ -693,7 +1151,10 @@ export const getScormCourses = async (req, res) => {
             }
 
             params.push(
-                validateUUID(company_id, "company_id")
+                validateUUID(
+                    company_id,
+                    "company_id"
+                )
             );
 
             conditions.push(
@@ -701,55 +1162,80 @@ export const getScormCourses = async (req, res) => {
             );
         }
 
+        // BUILD WHERE CLAUSE
+
         const whereClause =
             `WHERE ${conditions.join(" AND ")}`;
 
-        // TOTAL RECORDS
+        // GET TOTAL COURSE COUNT
 
         const countResult = await db.query(
-            `SELECT COUNT(*)::integer AS total
-             FROM public.scorm_courses c
-             ${whereClause}`,
+            `
+            SELECT COUNT(*)::INTEGER AS total
+
+            FROM public.scorm_courses c
+
+            ${whereClause}
+            `,
             params
         );
 
-        const total = countResult.rows[0].total;
+        const total =
+            countResult.rows[0].total;
 
-        // PAGINATED TRAINING RECORDS
-
-        const queryParams = [
-            ...params,
-            limit,
-            (page - 1) * limit
-        ];
+        // GET PAGINATED COURSE RECORDS
 
         const result = await db.query(
-            `${COURSE_SUMMARY_SQL}
-             ${whereClause}
-             ORDER BY c.updated_at DESC, c.course_id
-             LIMIT $${params.length + 1}
-             OFFSET $${params.length + 2}`,
-            queryParams
+            `
+            ${COURSE_SUMMARY_SQL}
+
+            ${whereClause}
+
+            ORDER BY
+                c.updated_at DESC,
+                c.course_id
+
+            LIMIT $${params.length + 1}
+
+            OFFSET $${params.length + 2}
+            `,
+            [
+                ...params,
+                limit,
+                (page - 1) * limit
+            ]
         );
 
         return res.status(200).json({
             success: true,
+
             message: "SCORM training retrieved successfully",
+
             count: result.rows.length,
+
             total,
+
             page,
+
             limit,
+
             total_pages: Math.ceil(total / limit),
+
             data: result.rows
         });
 
     } catch (error) {
-        return handleError(res, error, "retrieve SCORM training");
+        return handleError(
+            res,
+            error,
+            "retrieve SCORM training"
+        );
     }
 };
 
 // =====================================================
 // 3. GET SCORM COURSE BY ID
+// GET /courses/:courseId
 // =====================================================
 
 export const getScormCourseById = async (req, res) => {
@@ -762,23 +1248,55 @@ export const getScormCourseById = async (req, res) => {
         );
 
         const params = [courseId];
-        const scope = addCourseScope(actor, params);
+
+        const scope = addCourseScope(
+            actor,
+            params
+        );
+
+        // Retrieve the complete training structure.
 
         const result = await db.query(
-            `${COURSE_SUMMARY_SQL}
-             WHERE c.course_id = $1
-               AND ${scope}`,
+            `
+            ${COURSE_DETAIL_SQL}
+
+            WHERE c.course_id = $1
+
+            AND c.is_deleted = FALSE
+
+            AND ${scope}
+            `,
             params
         );
 
         if (!result.rows.length) {
-            throw apiError(404, "SCORM training not found");
+            throw apiError(
+                404,
+                "SCORM training not found"
+            );
         }
+
+        const data = result.rows[0];
+
+        // Calculate training summary.
+
+        const summary = buildCourseSummary(
+            data.lessons,
+            data.packages
+        );
 
         return res.status(200).json({
             success: true,
+
             message: "SCORM training retrieved successfully",
-            data: result.rows[0]
+
+            data: {
+                ...data,
+
+                ...summary,
+
+                summary
+            }
         });
 
     } catch (error) {
@@ -792,647 +1310,625 @@ export const getScormCourseById = async (req, res) => {
 
 // =====================================================
 // 4. UPDATE SCORM COURSE
+// PATCH /courses/:courseId
 // =====================================================
 
 export const updateScormCourse = async (req, res) => {
     try {
         const actor = getActor(req);
-        const body = validateBody(req.body);
 
         const courseId = validateUUID(
             req.params.courseId,
             "course ID"
         );
 
+        const body = validateBody(req.body);
+
+        // Prevent modification of protected fields.
+
+        rejectUnknownFields(
+            body,
+            EDITABLE_FIELDS
+        );
+
         const data = getCourseMetadata(body);
 
-        const allowedFields = [
-            "title",
-            "description",
-            "category",
-            "learning_objectives",
-            "target_audience",
-            "language",
-            "estimated_duration_minutes",
-            "cover_asset_id",
-            "expected_revision"
-        ];
-
-        // Prevent changes to protected fields
-
-        const invalidFields = Object.keys(body)
-            .filter(key => !allowedFields.includes(key));
-
-        if (invalidFields.length) {
-            throw apiError(
-                400,
-                `Unsupported fields: ${invalidFields.join(", ")}`
-            );
-        }
-
         if (!Object.keys(data).length) {
-            throw apiError(400, "No editable fields provided");
-        }
-
-        const expectedRevision = body.expected_revision;
-
-        if (
-            !Number.isInteger(expectedRevision) ||
-            expectedRevision <= 0
-        ) {
             throw apiError(
                 400,
-                "A valid expected_revision is required"
+                "No editable fields provided"
             );
         }
 
-        const result = await withTransaction(async client => {
+        const course = await withTransaction(
+            async client => {
 
-            // STEP 1: Lock authorized course
+                // STEP 1: Retrieve authorized course.
 
-            const course = await lockCourse(
-                client,
-                actor,
-                courseId
-            );
-
-            if (course.status === "archived") {
-                throw apiError(
-                    409,
-                    "Archived training cannot be edited"
-                );
-            }
-
-            // STEP 2: Retrieve editable draft
-
-            const draftResult = await client.query(
-                `SELECT version_id, revision
-                 FROM public.scorm_versions
-                 WHERE course_id = $1
-                   AND status = 'draft'
-                 FOR UPDATE`,
-                [courseId]
-            );
-
-            if (!draftResult.rows.length) {
-                throw apiError(
-                    409,
-                    "Create a new draft version before editing"
-                );
-            }
-
-            const draft = draftResult.rows[0];
-
-            // STEP 3: Validate revision
-
-            if (draft.revision !== expectedRevision) {
-                throw apiError(
-                    409,
-                    "Training has changed. Reload before saving"
-                );
-            }
-
-            // STEP 4: Validate new cover asset
-
-            if (has(data, "cover_asset_id")) {
-                await validateCoverAsset(
+                const current = await lockCourse(
                     client,
-                    data.cover_asset_id,
-                    course.company_id
+                    actor,
+                    courseId
                 );
-            }
 
-            // STEP 5: Prepare dynamic update query
+                // STEP 2: Validate cover image
+                // if it is being modified.
 
-            const params = [];
-            const updateFields = [];
+                if (has(data, "cover_asset_id")) {
+                    await validateCoverAsset(
+                        client,
+                        data.cover_asset_id,
+                        current.company_id
+                    );
+                }
 
-            for (const [key, value] of Object.entries(data)) {
-                const isJson = [
-                    "learning_objectives",
-                    "target_audience"
-                ].includes(key);
+                // STEP 3: Build dynamic update query.
 
-                params.push(isJson ? json(value) : value);
+                const params = [];
 
-                updateFields.push(
-                    `${key} = $${params.length}` +
-                    (isJson ? "::jsonb" : "")
+                const fields = [];
+
+                for (
+                    const [key, value]
+                    of Object.entries(data)
+                ) {
+                    const isJson =
+                        JSON_FIELDS.has(key);
+
+                    params.push(
+                        isJson
+                            ? json(value)
+                            : value
+                    );
+
+                    fields.push(
+                        `${key} = $${params.length}` +
+                        (isJson ? "::jsonb" : "")
+                    );
+                }
+
+                // STEP 4: Update modification information.
+
+                params.push(actor.userId);
+
+                fields.push(
+                    `updated_by = $${params.length}`,
+                    "updated_at = NOW()"
                 );
+
+                params.push(courseId);
+
+                // STEP 5: Update the original course.
+
+                const result = await client.query(
+                    `
+                    UPDATE public.scorm_courses
+
+                    SET ${fields.join(", ")}
+
+                    WHERE course_id = $${params.length}
+
+                    AND is_deleted = FALSE
+
+                    RETURNING *
+                    `,
+                    params
+                );
+
+                if (!result.rows.length) {
+                    throw apiError(
+                        404,
+                        "SCORM training not found"
+                    );
+                }
+
+                return result.rows[0];
             }
-
-            params.push(actor.userId);
-
-            updateFields.push(
-                `updated_by = $${params.length}`,
-                "updated_at = NOW()"
-            );
-
-            params.push(courseId);
-
-            // STEP 6: Update course metadata
-
-            const updatedCourse = await client.query(
-                `UPDATE public.scorm_courses
-                 SET ${updateFields.join(", ")}
-                 WHERE course_id = $${params.length}
-                 RETURNING *`,
-                params
-            );
-
-            // STEP 7: Increment draft revision
-
-            const updatedVersion = await client.query(
-                `UPDATE public.scorm_versions
-                 SET revision = revision + 1,
-                     updated_by = $1,
-                     updated_at = NOW()
-                 WHERE version_id = $2
-                 RETURNING version_id, revision`,
-                [actor.userId, draft.version_id]
-            );
-
-            return {
-                course: updatedCourse.rows[0],
-                draft_version: updatedVersion.rows[0]
-            };
-        });
+        );
 
         return res.status(200).json({
             success: true,
+
             message: "SCORM training updated successfully",
-            data: result
+
+            data: {
+                course
+            }
         });
 
     } catch (error) {
-        return handleError(res, error, "update SCORM training");
+        return handleError(
+            res,
+            error,
+            "update SCORM training"
+        );
     }
 };
 
 // =====================================================
 // 5. DUPLICATE SCORM COURSE
+// POST /courses/:courseId/duplicate
 // =====================================================
 
 export const duplicateScormCourse = async (req, res) => {
     try {
         const actor = getActor(req);
-        const body = validateBody(req.body ?? {});
 
         const courseId = validateUUID(
             req.params.courseId,
             "course ID"
         );
 
-        const sourceVersionId = body.source_version_id
-            ? validateUUID(
-                body.source_version_id,
-                "source_version_id"
+        const body = validateBody(
+            req.body ?? {}
+        );
+
+        // Only a custom title is accepted.
+
+        rejectUnknownFields(
+            body,
+            ["title"]
+        );
+
+        const requestedTitle = has(body, "title")
+            ? validateText(
+                body.title,
+                "title",
+                255
             )
             : null;
 
-        const invalidFields = Object.keys(body).filter(
-            key => !["title", "source_version_id"].includes(key)
-        );
+        const result = await withTransaction(
+            async client => {
 
-        if (invalidFields.length) {
-            throw apiError(
-                400,
-                `Unsupported fields: ${invalidFields.join(", ")}`
-            );
-        }
+                // STEP 1: Retrieve original course.
 
-        const result = await withTransaction(async client => {
-
-            // STEP 1: Retrieve and lock source course
-
-            const sourceCourse = await lockCourse(
-                client,
-                actor,
-                courseId
-            );
-
-            await validateCompany(
-                client,
-                sourceCourse.company_id
-            );
-
-            // STEP 2: Retrieve source version
-            // Priority: Draft > In review > Published
-
-            let versionResult;
-
-            if (sourceVersionId) {
-                versionResult = await client.query(
-                    `SELECT *
-                     FROM public.scorm_versions
-                     WHERE course_id = $1
-                       AND version_id = $2
-                       AND status IN (
-                           'draft', 'in_review', 'published'
-                       )
-                     FOR UPDATE`,
-                    [courseId, sourceVersionId]
+                const source = await lockCourse(
+                    client,
+                    actor,
+                    courseId
                 );
-            } else {
-                versionResult = await client.query(
-                    `SELECT *
-                     FROM public.scorm_versions
-                     WHERE course_id = $1
-                       AND (
-                           status IN ('draft', 'in_review')
-                           OR (
-                               status = 'published'
-                               AND version_id = $2
-                           )
-                       )
-                     ORDER BY
-                         CASE status
-                             WHEN 'draft' THEN 1
-                             WHEN 'in_review' THEN 2
-                             ELSE 3
-                         END,
-                         version_number DESC
-                     LIMIT 1
-                     FOR UPDATE`,
-                    [courseId, sourceCourse.current_version_id]
+
+                await validateCompany(
+                    client,
+                    source.company_id
                 );
-            }
 
-            if (!versionResult.rows.length) {
-                throw apiError(404, "Source version not found");
-            }
+                // STEP 2: Retrieve original lessons.
 
-            const sourceVersion = versionResult.rows[0];
+                const {
+                    rows: lessons
+                } = await client.query(
+                    `
+                    SELECT *
 
-            // STEP 3: Retrieve source lessons
+                    FROM public.scorm_lessons
 
-            const lessonsResult = await client.query(
-                `SELECT *
-                 FROM public.scorm_lessons
-                 WHERE version_id = $1
-                 ORDER BY sort_order`,
-                [sourceVersion.version_id]
-            );
+                    WHERE course_id = $1
 
-            // STEP 4: Retrieve source blocks
-
-            const blocksResult = await client.query(
-                `SELECT b.*
-                 FROM public.scorm_blocks b
-                 JOIN public.scorm_lessons l
-                     ON l.lesson_id = b.lesson_id
-                 WHERE l.version_id = $1
-                 ORDER BY l.sort_order, b.sort_order`,
-                [sourceVersion.version_id]
-            );
-
-            // STEP 5: Retrieve source questions
-
-            const questionsResult = await client.query(
-                `SELECT q.*
-                 FROM public.scorm_questions q
-                 JOIN public.scorm_lessons l
-                     ON l.lesson_id = q.lesson_id
-                 WHERE l.version_id = $1
-                 ORDER BY l.sort_order, q.sort_order`,
-                [sourceVersion.version_id]
-            );
-
-            // STEP 6: Retrieve media relationships
-
-            const assetsResult = await client.query(
-                `SELECT ba.*
-                 FROM public.scorm_block_assets ba
-                 JOIN public.scorm_blocks b
-                     ON b.block_id = ba.block_id
-                 JOIN public.scorm_lessons l
-                     ON l.lesson_id = b.lesson_id
-                 WHERE l.version_id = $1`,
-                [sourceVersion.version_id]
-            );
-
-            const lessons = lessonsResult.rows;
-            const blocks = blocksResult.rows;
-            const questions = questionsResult.rows;
-            const blockAssets = assetsResult.rows;
-
-            // STEP 7: Validate referenced media
-
-            await validateCoverAsset(
-                client,
-                sourceCourse.cover_asset_id,
-                sourceCourse.company_id
-            );
-
-            await validateAssets(
-                client,
-                blockAssets.map(asset => asset.asset_id),
-                sourceCourse.company_id
-            );
-
-            // STEP 8: Generate new identifiers
-
-            const newCourseId = randomUUID();
-            const newVersionId = randomUUID();
-
-            const idMap = new Map();
-
-            idMap.set(
-                sourceCourse.course_id,
-                newCourseId
-            );
-
-            idMap.set(
-                sourceVersion.version_id,
-                newVersionId
-            );
-
-            for (const lesson of lessons) {
-                idMap.set(
-                    lesson.lesson_id,
-                    randomUUID()
+                    ORDER BY sort_order
+                    `,
+                    [courseId]
                 );
-            }
 
-            for (const block of blocks) {
-                idMap.set(
-                    block.block_id,
-                    randomUUID()
+                // STEP 3: Retrieve original content blocks.
+
+                const {
+                    rows: blocks
+                } = await client.query(
+                    `
+                    SELECT b.*
+
+                    FROM public.scorm_blocks b
+
+                    JOIN public.scorm_lessons l
+                        ON l.lesson_id = b.lesson_id
+
+                    WHERE l.course_id = $1
+
+                    ORDER BY
+                        l.sort_order,
+                        b.sort_order
+                    `,
+                    [courseId]
                 );
-            }
 
-            for (const question of questions) {
-                idMap.set(
-                    question.question_id,
-                    randomUUID()
+                // STEP 4: Retrieve assessment questions.
+
+                const {
+                    rows: questions
+                } = await client.query(
+                    `
+                    SELECT q.*
+
+                    FROM public.scorm_questions q
+
+                    JOIN public.scorm_lessons l
+                        ON l.lesson_id = q.lesson_id
+
+                    WHERE l.course_id = $1
+
+                    ORDER BY
+                        l.sort_order,
+                        q.sort_order
+                    `,
+                    [courseId]
                 );
-            }
 
-            for (const asset of blockAssets) {
-                idMap.set(
-                    asset.block_asset_id,
-                    randomUUID()
+                // STEP 5: Retrieve media relationships.
+
+                const {
+                    rows: blockAssets
+                } = await client.query(
+                    `
+                    SELECT ba.*
+
+                    FROM public.scorm_block_assets ba
+
+                    JOIN public.scorm_blocks b
+                        ON b.block_id = ba.block_id
+
+                    JOIN public.scorm_lessons l
+                        ON l.lesson_id = b.lesson_id
+
+                    WHERE l.course_id = $1
+                    `,
+                    [courseId]
                 );
-            }
 
-            // STEP 9: Determine duplicated title
+                // STEP 6: Validate cover image and assets.
 
-            const newTitle = has(body, "title")
-                ? validateText(body.title, "title", 255)
-                : `${sourceCourse.title.slice(0, 248)} (Copy)`;
+                await validateCoverAsset(
+                    client,
+                    source.cover_asset_id,
+                    source.company_id
+                );
 
-            // STEP 10: Create new course
+                await validateAssets(
+                    client,
 
-            const newCourseResult = await client.query(
-                `INSERT INTO public.scorm_courses (
-                    course_id,
-                    company_id,
-                    title,
-                    description,
-                    category,
-                    learning_objectives,
-                    target_audience,
-                    language,
-                    estimated_duration_minutes,
-                    cover_asset_id,
-                    status,
-                    created_by,
-                    updated_by
-                )
-                VALUES (
-                    $1, $2, $3, $4, $5,
-                    $6::jsonb, $7::jsonb,
-                    $8, $9, $10, 'draft',
-                    $11, $11
-                )
-                RETURNING *`,
-                [
-                    newCourseId,
-                    sourceCourse.company_id,
-                    newTitle,
-                    sourceCourse.description,
-                    sourceCourse.category,
-                    json(sourceCourse.learning_objectives),
-                    json(sourceCourse.target_audience),
-                    sourceCourse.language,
-                    sourceCourse.estimated_duration_minutes,
-                    sourceCourse.cover_asset_id,
-                    actor.userId
-                ]
-            );
+                    blockAssets.map(
+                        asset => asset.asset_id
+                    ),
 
-            // STEP 11: Create new draft version
+                    source.company_id
+                );
 
-            const newVersionResult = await client.query(
-                `INSERT INTO public.scorm_versions (
-                    version_id,
-                    course_id,
-                    version_number,
-                    revision,
-                    schema_version,
-                    status,
-                    theme_config,
-                    navigation_config,
-                    completion_config,
-                    created_by,
-                    updated_by
-                )
-                VALUES (
-                    $1, $2, 1, 1, $3, 'draft',
-                    $4::jsonb, $5::jsonb, $6::jsonb,
-                    $7, $7
-                )
-                RETURNING *`,
-                [
-                    newVersionId,
-                    newCourseId,
-                    sourceVersion.schema_version,
-                    json(remapReferences(
-                        sourceVersion.theme_config,
-                        idMap
-                    )),
-                    json(remapReferences(
-                        sourceVersion.navigation_config,
-                        idMap
-                    )),
-                    json(remapReferences(
-                        sourceVersion.completion_config,
-                        idMap
-                    )),
-                    actor.userId
-                ]
-            );
+                // STEP 7: Generate new course ID.
 
-            // STEP 12: Copy all lessons
+                const newCourseId = randomUUID();
 
-            for (const lesson of lessons) {
-                await client.query(
-                    `INSERT INTO public.scorm_lessons (
-                        lesson_id,
-                        version_id,
-                        title,
-                        description,
-                        lesson_type,
-                        sort_order,
-                        settings,
-                        estimated_duration_minutes,
-                        is_mandatory
-                    )
-                    VALUES (
-                        $1, $2, $3, $4, $5,
-                        $6, $7::jsonb, $8, $9
-                    )`,
+                // STEP 8: Generate replacement identifiers.
+
+                const idMap = new Map([
                     [
-                        idMap.get(lesson.lesson_id),
-                        newVersionId,
-                        lesson.title,
-                        lesson.description,
-                        lesson.lesson_type,
-                        lesson.sort_order,
-                        json(remapReferences(
-                            lesson.settings,
-                            idMap
-                        )),
-                        lesson.estimated_duration_minutes,
-                        lesson.is_mandatory
+                        source.course_id,
+                        newCourseId
                     ]
-                );
-            }
+                ]);
 
-            // STEP 13: Copy all content blocks
-
-            for (const block of blocks) {
-                await client.query(
-                    `INSERT INTO public.scorm_blocks (
-                        block_id,
-                        lesson_id,
-                        block_type,
-                        block_variant,
-                        schema_version,
-                        sort_order,
-                        content,
-                        settings,
-                        styles,
-                        is_mandatory
-                    )
-                    VALUES (
-                        $1, $2, $3, $4, $5, $6,
-                        $7::jsonb, $8::jsonb, $9::jsonb,
-                        $10
-                    )`,
-                    [
-                        idMap.get(block.block_id),
-                        idMap.get(block.lesson_id),
-                        block.block_type,
-                        block.block_variant,
-                        block.schema_version,
-                        block.sort_order,
-                        json(remapReferences(
-                            block.content,
-                            idMap
-                        )),
-                        json(remapReferences(
-                            block.settings,
-                            idMap
-                        )),
-                        json(remapReferences(
-                            block.styles,
-                            idMap
-                        )),
-                        block.is_mandatory
-                    ]
-                );
-            }
-
-            // STEP 14: Copy assessment questions
-
-            for (const question of questions) {
-                await client.query(
-                    `INSERT INTO public.scorm_questions (
-                        question_id,
-                        lesson_id,
-                        question_type,
-                        question_text,
-                        options,
-                        correct_answer,
-                        correct_feedback,
-                        incorrect_feedback,
-                        marks,
-                        sort_order,
-                        settings
-                    )
-                    VALUES (
-                        $1, $2, $3, $4,
-                        $5::jsonb, $6::jsonb,
-                        $7, $8, $9, $10,
-                        $11::jsonb
-                    )`,
-                    [
-                        idMap.get(question.question_id),
-                        idMap.get(question.lesson_id),
-                        question.question_type,
-                        question.question_text,
-                        json(remapReferences(
-                            question.options,
-                            idMap
-                        )),
-                        json(remapReferences(
-                            question.correct_answer,
-                            idMap
-                        )),
-                        question.correct_feedback,
-                        question.incorrect_feedback,
-                        question.marks,
-                        question.sort_order,
-                        json(remapReferences(
-                            question.settings,
-                            idMap
-                        ))
-                    ]
-                );
-            }
-
-            // STEP 15: Copy media relationships
-
-            for (const asset of blockAssets) {
-                await client.query(
-                    `INSERT INTO public.scorm_block_assets (
-                        block_asset_id,
-                        block_id,
-                        asset_id,
-                        usage_role,
-                        sort_order
-                    )
-                    VALUES ($1, $2, $3, $4, $5)`,
-                    [
-                        idMap.get(asset.block_asset_id),
-                        idMap.get(asset.block_id),
-                        asset.asset_id,
-                        asset.usage_role,
-                        asset.sort_order
-                    ]
-                );
-            }
-
-            return {
-                course: newCourseResult.rows[0],
-                draft_version: newVersionResult.rows[0],
-
-                source_course_id: courseId,
-                source_version_id: sourceVersion.version_id,
-
-                duplicated_content: {
-                    lessons: lessons.length,
-                    blocks: blocks.length,
-                    questions: questions.length,
-                    asset_relationships: blockAssets.length
+                for (const lesson of lessons) {
+                    idMap.set(
+                        lesson.lesson_id,
+                        randomUUID()
+                    );
                 }
-            };
-        });
+
+                for (const block of blocks) {
+                    idMap.set(
+                        block.block_id,
+                        randomUUID()
+                    );
+                }
+
+                for (const question of questions) {
+                    idMap.set(
+                        question.question_id,
+                        randomUUID()
+                    );
+                }
+
+                for (const asset of blockAssets) {
+                    idMap.set(
+                        asset.block_asset_id,
+                        randomUUID()
+                    );
+                }
+
+                // Helper to remap JSONB content.
+
+                const copyJson = value =>
+                    json(
+                        remapReferences(
+                            value,
+                            idMap
+                        )
+                    );
+
+                // STEP 9: Determine duplicated title.
+
+                const newTitle =
+                    requestedTitle ??
+                    `${Array.from(source.title)
+                        .slice(0, 248)
+                        .join("")} (Copy)`;
+
+                // STEP 10: Create new independent course.
+
+                const course = await insertCourse(
+                    client,
+
+                    {
+                        ...source,
+
+                        title: newTitle,
+
+                        theme_config:
+                            remapReferences(
+                                source.theme_config,
+                                idMap
+                            ),
+
+                        navigation_config:
+                            remapReferences(
+                                source.navigation_config,
+                                idMap
+                            ),
+
+                        completion_config:
+                            remapReferences(
+                                source.completion_config,
+                                idMap
+                            )
+                    },
+
+                    source.company_id,
+
+                    actor.userId,
+
+                    newCourseId
+                );
+
+                // STEP 11: Copy lessons.
+
+                for (const lesson of lessons) {
+                    await client.query(
+                        `
+                        INSERT INTO public.scorm_lessons (
+                            lesson_id,
+                            course_id,
+                            title,
+                            description,
+                            lesson_type,
+                            sort_order,
+                            settings,
+                            estimated_duration_minutes,
+                            is_mandatory
+                        )
+                        VALUES (
+                            $1,
+                            $2,
+                            $3,
+                            $4,
+                            $5,
+                            $6,
+                            $7::jsonb,
+                            $8,
+                            $9
+                        )
+                        `,
+                        [
+                            idMap.get(lesson.lesson_id),
+
+                            newCourseId,
+
+                            lesson.title,
+
+                            lesson.description,
+
+                            lesson.lesson_type,
+
+                            lesson.sort_order,
+
+                            copyJson(lesson.settings),
+
+                            lesson.estimated_duration_minutes,
+
+                            lesson.is_mandatory
+                        ]
+                    );
+                }
+
+                // STEP 12: Copy content blocks.
+
+                for (const block of blocks) {
+                    await client.query(
+                        `
+                        INSERT INTO public.scorm_blocks (
+                            block_id,
+                            lesson_id,
+                            block_type,
+                            block_variant,
+                            schema_version,
+                            sort_order,
+                            content,
+                            settings,
+                            styles,
+                            is_mandatory
+                        )
+                        VALUES (
+                            $1,
+                            $2,
+                            $3,
+                            $4,
+                            $5,
+                            $6,
+                            $7::jsonb,
+                            $8::jsonb,
+                            $9::jsonb,
+                            $10
+                        )
+                        `,
+                        [
+                            idMap.get(block.block_id),
+
+                            idMap.get(block.lesson_id),
+
+                            block.block_type,
+
+                            block.block_variant,
+
+                            block.schema_version,
+
+                            block.sort_order,
+
+                            copyJson(block.content),
+
+                            copyJson(block.settings),
+
+                            copyJson(block.styles),
+
+                            block.is_mandatory
+                        ]
+                    );
+                }
+
+                // STEP 13: Copy assessment questions.
+
+                for (const question of questions) {
+                    await client.query(
+                        `
+                        INSERT INTO public.scorm_questions (
+                            question_id,
+                            lesson_id,
+                            question_type,
+                            question_text,
+                            options,
+                            correct_answer,
+                            correct_feedback,
+                            incorrect_feedback,
+                            marks,
+                            sort_order,
+                            settings
+                        )
+                        VALUES (
+                            $1,
+                            $2,
+                            $3,
+                            $4,
+                            $5::jsonb,
+                            $6::jsonb,
+                            $7,
+                            $8,
+                            $9,
+                            $10,
+                            $11::jsonb
+                        )
+                        `,
+                        [
+                            idMap.get(
+                                question.question_id
+                            ),
+
+                            idMap.get(
+                                question.lesson_id
+                            ),
+
+                            question.question_type,
+
+                            question.question_text,
+
+                            copyJson(
+                                question.options
+                            ),
+
+                            copyJson(
+                                question.correct_answer
+                            ),
+
+                            question.correct_feedback,
+
+                            question.incorrect_feedback,
+
+                            question.marks,
+
+                            question.sort_order,
+
+                            copyJson(
+                                question.settings
+                            )
+                        ]
+                    );
+                }
+
+                // STEP 14: Copy media relationships.
+                //
+                // Actual S3 files are reused.
+                // New assets are not uploaded.
+
+                for (const asset of blockAssets) {
+                    await client.query(
+                        `
+                        INSERT INTO public.scorm_block_assets (
+                            block_asset_id,
+                            block_id,
+                            asset_id,
+                            usage_role,
+                            sort_order
+                        )
+                        VALUES (
+                            $1,
+                            $2,
+                            $3,
+                            $4,
+                            $5
+                        )
+                        `,
+                        [
+                            idMap.get(
+                                asset.block_asset_id
+                            ),
+
+                            idMap.get(
+                                asset.block_id
+                            ),
+
+                            asset.asset_id,
+
+                            asset.usage_role,
+
+                            asset.sort_order
+                        ]
+                    );
+                }
+
+                // Assignments, packages and learner records
+                // are deliberately not duplicated.
+
+                return {
+                    course,
+
+                    source_course_id: courseId,
+
+                    duplicated_content: {
+                        lessons: lessons.length,
+
+                        blocks: blocks.length,
+
+                        questions: questions.length,
+
+                        asset_relationships:
+                            blockAssets.length
+                    }
+                };
+            }
+        );
 
         return res.status(201).json({
             success: true,
+
             message: "SCORM training duplicated successfully",
+
             data: result
         });
 
@@ -1446,10 +1942,11 @@ export const duplicateScormCourse = async (req, res) => {
 };
 
 // =====================================================
-// 6. ARCHIVE SCORM COURSE
+// 6. DELETE SCORM COURSE
+// DELETE /courses/:courseId
 // =====================================================
 
-export const archiveScormCourse = async (req, res) => {
+export const deleteScormCourse = async (req, res) => {
     try {
         const actor = getActor(req);
 
@@ -1458,975 +1955,83 @@ export const archiveScormCourse = async (req, res) => {
             "course ID"
         );
 
-        const result = await withTransaction(async client => {
+        const result = await withTransaction(
+            async client => {
 
-            // STEP 1: Retrieve authorized course
+                // STEP 1: Retrieve authorized course.
+                //
+                // Include deleted courses to support
+                // repeated delete requests safely.
 
-            const course = await lockCourse(
-                client,
-                actor,
-                courseId
-            );
+                const course = await lockCourse(
+                    client,
+                    actor,
+                    courseId,
+                    {
+                        includeDeleted: true
+                    }
+                );
 
-            // STEP 2: Handle repeated archive requests
+                // STEP 2: Handle repeated delete request.
 
-            if (course.status === "archived") {
+                if (course.is_deleted) {
+                    return {
+                        course,
+                        alreadyDeleted: true
+                    };
+                }
+
+                // STEP 3: Soft-delete original course.
+
+                const updated = await client.query(
+                    `
+                    UPDATE public.scorm_courses
+
+                    SET
+                        is_deleted = TRUE,
+
+                        deleted_at = NOW(),
+
+                        deleted_by = $1,
+
+                        updated_by = $1,
+
+                        updated_at = NOW()
+
+                    WHERE course_id = $2
+
+                    AND is_deleted = FALSE
+
+                    RETURNING *
+                    `,
+                    [
+                        actor.userId,
+                        courseId
+                    ]
+                );
+
                 return {
-                    course,
-                    alreadyArchived: true
+                    course: updated.rows[0],
+                    alreadyDeleted: false
                 };
             }
-
-            // STEP 3: Archive master training record
-
-            const archiveResult = await client.query(
-                `UPDATE public.scorm_courses
-                 SET status = 'archived',
-                     archived_at = NOW(),
-                     updated_at = NOW(),
-                     updated_by = $1
-                 WHERE course_id = $2
-                 RETURNING *`,
-                [actor.userId, courseId]
-            );
-
-            return {
-                course: archiveResult.rows[0],
-                alreadyArchived: false
-            };
-        });
+        );
 
         return res.status(200).json({
             success: true,
-            message: result.alreadyArchived
-                ? "SCORM training is already archived"
-                : "SCORM training archived successfully",
+
+            message: result.alreadyDeleted
+                ? "SCORM training is already deleted"
+                : "SCORM training deleted successfully",
+
             data: result.course
         });
 
     } catch (error) {
-        return handleError(res, error, "archive SCORM training");
-    }
-};
-
-// =====================================================
-// 7. GET ALL SCORM VERSIONS
-// =====================================================
-
-export const getScormVersions = async (req, res) => {
-    try {
-        const actor = getActor(req);
-
-        const courseId = validateUUID(
-            req.params.courseId,
-            "course ID"
-        );
-
-        const params = [courseId];
-        const scope = addCourseScope(actor, params);
-
-        const result = await db.query(
-            `
-            SELECT
-                c.course_id,
-                c.title,
-                c.status AS course_status,
-                c.company_id,
-                c.current_version_id,
-
-                COALESCE(
-                    (
-                        SELECT jsonb_agg(
-                            jsonb_build_object(
-                                'version_id', v.version_id,
-                                'version_number', v.version_number,
-                                'revision', v.revision,
-                                'schema_version', v.schema_version,
-                                'status', v.status,
-                                'version_notes', v.version_notes,
-                                'player_version', v.player_version,
-
-                                'is_current',
-                                COALESCE(
-                                    v.version_id = c.current_version_id,
-                                    FALSE
-                                ),
-
-                                'created_by', v.created_by,
-                                'created_by_name', creator.full_name,
-
-                                'published_by', v.published_by,
-                                'published_by_name', publisher.full_name,
-
-                                'created_at', v.created_at,
-                                'updated_at', v.updated_at,
-                                'published_at', v.published_at,
-
-                                'total_lessons', (
-                                    SELECT COUNT(*)
-                                    FROM public.scorm_lessons l
-                                    WHERE l.version_id = v.version_id
-                                    AND l.lesson_type = 'learning'
-                                ),
-
-                                'total_assessments', (
-                                    SELECT COUNT(*)
-                                    FROM public.scorm_lessons l
-                                    WHERE l.version_id = v.version_id
-                                    AND l.lesson_type = 'assessment'
-                                ),
-
-                                'total_blocks', (
-                                    SELECT COUNT(*)
-                                    FROM public.scorm_blocks b
-                                    JOIN public.scorm_lessons l
-                                        ON l.lesson_id = b.lesson_id
-                                    WHERE l.version_id = v.version_id
-                                ),
-
-                                'total_questions', (
-                                    SELECT COUNT(*)
-                                    FROM public.scorm_questions q
-                                    JOIN public.scorm_lessons l
-                                        ON l.lesson_id = q.lesson_id
-                                    WHERE l.version_id = v.version_id
-                                ),
-
-                                'total_packages', (
-                                    SELECT COUNT(*)
-                                    FROM public.scorm_packages p
-                                    WHERE p.version_id = v.version_id
-                                    AND p.validation_status = 'valid'
-                                )
-                            )
-                            ORDER BY v.version_number DESC
-                        )
-
-                        FROM public.scorm_versions v
-
-                        LEFT JOIN public.users creator
-                            ON creator.user_id = v.created_by
-
-                        LEFT JOIN public.users publisher
-                            ON publisher.user_id = v.published_by
-
-                        WHERE v.course_id = c.course_id
-                    ),
-                    '[]'::jsonb
-                ) AS versions
-
-            FROM public.scorm_courses c
-
-            WHERE c.course_id = $1
-            AND ${scope}
-            `,
-            params
-        );
-
-        if (!result.rows.length) {
-            throw apiError(404, "SCORM training not found");
-        }
-
-        const course = result.rows[0];
-
-        return res.status(200).json({
-            success: true,
-            message: "SCORM versions retrieved successfully",
-            count: course.versions.length,
-            data: course
-        });
-
-    } catch (error) {
         return handleError(
             res,
             error,
-            "retrieve SCORM versions"
-        );
-    }
-};
-
-// =====================================================
-// 8. CREATE NEW SCORM VERSION
-// =====================================================
-
-export const createScormVersion = async (req, res) => {
-    try {
-        const actor = getActor(req);
-        const body = validateBody(req.body ?? {});
-
-        const courseId = validateUUID(
-            req.params.courseId,
-            "course ID"
-        );
-
-        const allowedFields = [
-            "source_version_id",
-            "version_notes"
-        ];
-
-        const invalidFields = Object.keys(body).filter(
-            key => !allowedFields.includes(key)
-        );
-
-        if (invalidFields.length) {
-            throw apiError(
-                400,
-                `Unsupported fields: ${invalidFields.join(", ")}`
-            );
-        }
-
-        const sourceVersionId = body.source_version_id == null
-            ? null
-            : validateUUID(
-                body.source_version_id,
-                "source_version_id"
-            );
-
-        const versionNotes = has(body, "version_notes")
-            ? validateText(
-                body.version_notes,
-                "version_notes",
-                5000,
-                true
-            )
-            : null;
-
-        const result = await withTransaction(async client => {
-
-            // STEP 1: Lock and validate parent course
-
-            const course = await lockCourse(
-                client,
-                actor,
-                courseId
-            );
-
-            if (course.status === "archived") {
-                throw apiError(
-                    409,
-                    "Archived training cannot have new versions"
-                );
-            }
-
-            await validateCompany(
-                client,
-                course.company_id
-            );
-
-            // STEP 2: Check for an existing active draft
-
-            const existingDraftResult = await client.query(
-                `
-                SELECT
-                    version_id,
-                    version_number,
-                    revision,
-                    status
-                FROM public.scorm_versions
-                WHERE course_id = $1
-                AND status IN ('draft', 'in_review')
-                FOR UPDATE
-                `,
-                [courseId]
-            );
-
-            if (existingDraftResult.rows.length) {
-                throw apiError(
-                    409,
-                    "An active draft already exists for this training"
-                );
-            }
-
-            // STEP 3: Determine source version
-
-            const selectedVersionId =
-                sourceVersionId ??
-                course.current_version_id;
-
-            if (!selectedVersionId) {
-                throw apiError(
-                    409,
-                    "No published source version is available"
-                );
-            }
-
-            // STEP 4: Retrieve published source version
-
-            const sourceVersionResult = await client.query(
-                `
-                SELECT *
-                FROM public.scorm_versions
-                WHERE version_id = $1
-                AND course_id = $2
-                AND status = 'published'
-                FOR UPDATE
-                `,
-                [selectedVersionId, courseId]
-            );
-
-            if (!sourceVersionResult.rows.length) {
-                throw apiError(
-                    404,
-                    "Published source version not found"
-                );
-            }
-
-            const sourceVersion =
-                sourceVersionResult.rows[0];
-
-            // STEP 5: Calculate next version number
-
-            const nextVersionResult = await client.query(
-                `
-                SELECT
-                    COALESCE(MAX(version_number), 0) + 1
-                    AS next_version_number
-                FROM public.scorm_versions
-                WHERE course_id = $1
-                `,
-                [courseId]
-            );
-
-            const nextVersionNumber =
-                nextVersionResult.rows[0].next_version_number;
-
-            // STEP 6: Retrieve source lessons
-
-            const lessonsResult = await client.query(
-                `
-                SELECT *
-                FROM public.scorm_lessons
-                WHERE version_id = $1
-                ORDER BY sort_order
-                `,
-                [selectedVersionId]
-            );
-
-            // STEP 7: Retrieve source content blocks
-
-            const blocksResult = await client.query(
-                `
-                SELECT b.*
-                FROM public.scorm_blocks b
-                JOIN public.scorm_lessons l
-                    ON l.lesson_id = b.lesson_id
-                WHERE l.version_id = $1
-                ORDER BY l.sort_order, b.sort_order
-                `,
-                [selectedVersionId]
-            );
-
-            // STEP 8: Retrieve assessment questions
-
-            const questionsResult = await client.query(
-                `
-                SELECT q.*
-                FROM public.scorm_questions q
-                JOIN public.scorm_lessons l
-                    ON l.lesson_id = q.lesson_id
-                WHERE l.version_id = $1
-                ORDER BY l.sort_order, q.sort_order
-                `,
-                [selectedVersionId]
-            );
-
-            // STEP 9: Retrieve block-media relationships
-
-            const blockAssetsResult = await client.query(
-                `
-                SELECT ba.*
-                FROM public.scorm_block_assets ba
-                JOIN public.scorm_blocks b
-                    ON b.block_id = ba.block_id
-                JOIN public.scorm_lessons l
-                    ON l.lesson_id = b.lesson_id
-                WHERE l.version_id = $1
-                `,
-                [selectedVersionId]
-            );
-
-            const lessons = lessonsResult.rows;
-            const blocks = blocksResult.rows;
-            const questions = questionsResult.rows;
-            const blockAssets = blockAssetsResult.rows;
-
-            // STEP 10: Validate media ownership
-
-            await validateCoverAsset(
-                client,
-                course.cover_asset_id,
-                course.company_id
-            );
-
-            await validateAssets(
-                client,
-                blockAssets.map(asset => asset.asset_id),
-                course.company_id
-            );
-
-            // STEP 11: Generate new identifiers
-
-            const newVersionId = randomUUID();
-            const idMap = new Map();
-
-            idMap.set(
-                sourceVersion.version_id,
-                newVersionId
-            );
-
-            for (const lesson of lessons) {
-                idMap.set(
-                    lesson.lesson_id,
-                    randomUUID()
-                );
-            }
-
-            for (const block of blocks) {
-                idMap.set(
-                    block.block_id,
-                    randomUUID()
-                );
-            }
-
-            for (const question of questions) {
-                idMap.set(
-                    question.question_id,
-                    randomUUID()
-                );
-            }
-
-            for (const asset of blockAssets) {
-                idMap.set(
-                    asset.block_asset_id,
-                    randomUUID()
-                );
-            }
-
-            // Helper for copying JSONB with remapped IDs
-
-            const copyJson = value =>
-                json(remapReferences(value, idMap));
-
-            // STEP 12: Create the new draft version
-
-            const newVersionResult = await client.query(
-                `
-                INSERT INTO public.scorm_versions (
-                    version_id,
-                    course_id,
-                    version_number,
-                    revision,
-                    schema_version,
-                    status,
-                    theme_config,
-                    navigation_config,
-                    completion_config,
-                    version_notes,
-                    created_by,
-                    updated_by
-                )
-                VALUES (
-                    $1, $2, $3, 1, $4, 'draft',
-                    $5::jsonb,
-                    $6::jsonb,
-                    $7::jsonb,
-                    $8, $9, $9
-                )
-                RETURNING *
-                `,
-                [
-                    newVersionId,
-                    courseId,
-                    nextVersionNumber,
-                    sourceVersion.schema_version,
-
-                    copyJson(sourceVersion.theme_config),
-                    copyJson(sourceVersion.navigation_config),
-                    copyJson(sourceVersion.completion_config),
-
-                    versionNotes,
-                    actor.userId
-                ]
-            );
-
-            // STEP 13: Copy all lessons
-
-            for (const lesson of lessons) {
-                await client.query(
-                    `
-                    INSERT INTO public.scorm_lessons (
-                        lesson_id,
-                        version_id,
-                        title,
-                        description,
-                        lesson_type,
-                        sort_order,
-                        settings,
-                        estimated_duration_minutes,
-                        is_mandatory
-                    )
-                    VALUES (
-                        $1, $2, $3, $4, $5,
-                        $6, $7::jsonb, $8, $9
-                    )
-                    `,
-                    [
-                        idMap.get(lesson.lesson_id),
-                        newVersionId,
-                        lesson.title,
-                        lesson.description,
-                        lesson.lesson_type,
-                        lesson.sort_order,
-
-                        copyJson(lesson.settings),
-
-                        lesson.estimated_duration_minutes,
-                        lesson.is_mandatory
-                    ]
-                );
-            }
-
-            // STEP 14: Copy all content blocks
-
-            for (const block of blocks) {
-                await client.query(
-                    `
-                    INSERT INTO public.scorm_blocks (
-                        block_id,
-                        lesson_id,
-                        block_type,
-                        block_variant,
-                        schema_version,
-                        sort_order,
-                        content,
-                        settings,
-                        styles,
-                        is_mandatory
-                    )
-                    VALUES (
-                        $1, $2, $3, $4, $5, $6,
-                        $7::jsonb,
-                        $8::jsonb,
-                        $9::jsonb,
-                        $10
-                    )
-                    `,
-                    [
-                        idMap.get(block.block_id),
-                        idMap.get(block.lesson_id),
-                        block.block_type,
-                        block.block_variant,
-                        block.schema_version,
-                        block.sort_order,
-
-                        copyJson(block.content),
-                        copyJson(block.settings),
-                        copyJson(block.styles),
-
-                        block.is_mandatory
-                    ]
-                );
-            }
-
-            // STEP 15: Copy assessment questions
-
-            for (const question of questions) {
-                await client.query(
-                    `
-                    INSERT INTO public.scorm_questions (
-                        question_id,
-                        lesson_id,
-                        question_type,
-                        question_text,
-                        options,
-                        correct_answer,
-                        correct_feedback,
-                        incorrect_feedback,
-                        marks,
-                        sort_order,
-                        settings
-                    )
-                    VALUES (
-                        $1, $2, $3, $4,
-                        $5::jsonb,
-                        $6::jsonb,
-                        $7, $8, $9, $10,
-                        $11::jsonb
-                    )
-                    `,
-                    [
-                        idMap.get(question.question_id),
-                        idMap.get(question.lesson_id),
-                        question.question_type,
-                        question.question_text,
-
-                        copyJson(question.options),
-                        copyJson(question.correct_answer),
-
-                        question.correct_feedback,
-                        question.incorrect_feedback,
-                        question.marks,
-                        question.sort_order,
-
-                        copyJson(question.settings)
-                    ]
-                );
-            }
-
-            // STEP 16: Copy media relationships
-
-            for (const asset of blockAssets) {
-                await client.query(
-                    `
-                    INSERT INTO public.scorm_block_assets (
-                        block_asset_id,
-                        block_id,
-                        asset_id,
-                        usage_role,
-                        sort_order
-                    )
-                    VALUES ($1, $2, $3, $4, $5)
-                    `,
-                    [
-                        idMap.get(asset.block_asset_id),
-                        idMap.get(asset.block_id),
-                        asset.asset_id,
-                        asset.usage_role,
-                        asset.sort_order
-                    ]
-                );
-            }
-
-            // STEP 17: Update course modification details
-
-            await client.query(
-                `
-                UPDATE public.scorm_courses
-                SET
-                    updated_by = $1,
-                    updated_at = NOW()
-                WHERE course_id = $2
-                `,
-                [actor.userId, courseId]
-            );
-
-            // Do not modify current_version_id.
-            // Do not modify the published course status.
-            // Do not copy previous learner records.
-
-            return {
-                course_id: courseId,
-
-                source_version_id:
-                    sourceVersion.version_id,
-
-                source_version_number:
-                    sourceVersion.version_number,
-
-                current_version_id:
-                    course.current_version_id,
-
-                draft_version:
-                    newVersionResult.rows[0],
-
-                copied_content: {
-                    lessons: lessons.length,
-                    blocks: blocks.length,
-                    questions: questions.length,
-                    asset_relationships: blockAssets.length
-                }
-            };
-        });
-
-        return res.status(201).json({
-            success: true,
-            message: "New SCORM draft version created successfully",
-            data: result
-        });
-
-    } catch (error) {
-        return handleError(
-            res,
-            error,
-            "create SCORM version"
-        );
-    }
-};
-
-// =====================================================
-// 9. GET SCORM VERSION BY ID
-// =====================================================
-
-export const getScormVersionById = async (req, res) => {
-    try {
-        const actor = getActor(req);
-
-        const versionId = validateUUID(
-            req.params.versionId,
-            "version ID"
-        );
-
-        const params = [versionId];
-        const scope = addCourseScope(actor, params, "c");
-
-        const result = await db.query(
-            `
-            SELECT
-
-                -- COURSE INFORMATION
-
-                to_jsonb(c) AS course,
-
-                -- VERSION INFORMATION
-
-                to_jsonb(v) AS version,
-
-                creator.full_name AS created_by_name,
-                publisher.full_name AS published_by_name,
-
-                COALESCE(
-                    v.version_id = c.current_version_id,
-                    FALSE
-                ) AS is_current_version,
-
-                -- LESSON STRUCTURE
-
-                COALESCE(
-                    (
-                        SELECT jsonb_agg(
-
-                            to_jsonb(l) ||
-
-                            jsonb_build_object(
-
-                                -- CONTENT BLOCKS
-
-                                'blocks',
-
-                                COALESCE(
-                                    (
-                                        SELECT jsonb_agg(
-
-                                            to_jsonb(b) ||
-
-                                            jsonb_build_object(
-
-                                                -- MEDIA ASSETS
-
-                                                'assets',
-
-                                                COALESCE(
-                                                    (
-                                                        SELECT jsonb_agg(
-                                                            jsonb_build_object(
-                                                                'block_asset_id',
-                                                                ba.block_asset_id,
-
-                                                                'asset_id',
-                                                                ba.asset_id,
-
-                                                                'usage_role',
-                                                                ba.usage_role,
-
-                                                                'sort_order',
-                                                                ba.sort_order,
-
-                                                                'asset_type',
-                                                                a.asset_type,
-
-                                                                'original_filename',
-                                                                a.original_filename,
-
-                                                                'mime_type',
-                                                                a.mime_type,
-
-                                                                'file_size_bytes',
-                                                                a.file_size_bytes,
-
-                                                                'metadata',
-                                                                a.metadata,
-
-                                                                'status',
-                                                                a.status
-                                                            )
-
-                                                            ORDER BY
-                                                                ba.sort_order,
-                                                                ba.block_asset_id
-                                                        )
-
-                                                        FROM
-                                                            public.scorm_block_assets ba
-
-                                                        JOIN public.scorm_assets a
-                                                            ON a.asset_id = ba.asset_id
-
-                                                        WHERE ba.block_id = b.block_id
-
-                                                        AND (
-                                                            a.company_id IS NULL
-                                                            OR
-                                                            a.company_id = c.company_id
-                                                        )
-                                                    ),
-                                                    '[]'::jsonb
-                                                )
-                                            )
-
-                                            ORDER BY b.sort_order
-                                        )
-
-                                        FROM public.scorm_blocks b
-
-                                        WHERE b.lesson_id = l.lesson_id
-                                    ),
-                                    '[]'::jsonb
-                                ),
-
-                                -- ASSESSMENT QUESTIONS
-
-                                'questions',
-
-                                COALESCE(
-                                    (
-                                        SELECT jsonb_agg(
-                                            to_jsonb(q)
-                                            ORDER BY q.sort_order
-                                        )
-
-                                        FROM public.scorm_questions q
-
-                                        WHERE q.lesson_id = l.lesson_id
-                                    ),
-                                    '[]'::jsonb
-                                )
-                            )
-
-                            ORDER BY l.sort_order
-                        )
-
-                        FROM public.scorm_lessons l
-
-                        WHERE l.version_id = v.version_id
-                    ),
-                    '[]'::jsonb
-                ) AS lessons,
-
-                -- GENERATED SCORM PACKAGES
-
-                COALESCE(
-                    (
-                        SELECT jsonb_agg(
-                            jsonb_build_object(
-                                'package_id',
-                                p.package_id,
-
-                                'package_filename',
-                                p.package_filename,
-
-                                'scorm_standard',
-                                p.scorm_standard,
-
-                                'player_version',
-                                p.player_version,
-
-                                'package_size_bytes',
-                                p.package_size_bytes,
-
-                                'validation_status',
-                                p.validation_status,
-
-                                'generated_at',
-                                p.generated_at,
-
-                                'generated_by',
-                                p.generated_by
-                            )
-
-                            ORDER BY p.generated_at DESC
-                        )
-
-                        FROM public.scorm_packages p
-
-                        WHERE p.version_id = v.version_id
-                    ),
-                    '[]'::jsonb
-                ) AS packages
-
-            FROM public.scorm_versions v
-
-            JOIN public.scorm_courses c
-                ON c.course_id = v.course_id
-
-            LEFT JOIN public.users creator
-                ON creator.user_id = v.created_by
-
-            LEFT JOIN public.users publisher
-                ON publisher.user_id = v.published_by
-
-            WHERE v.version_id = $1
-
-            AND ${scope}
-            `,
-            params
-        );
-
-        if (!result.rows.length) {
-            throw apiError(
-                404,
-                "SCORM version not found"
-            );
-        }
-
-        const data = result.rows[0];
-
-        // CALCULATE VERSION SUMMARY
-
-        const summary = {
-            total_lessons: 0,
-            total_assessments: 0,
-            total_blocks: 0,
-            total_questions: 0,
-            total_asset_relationships: 0,
-            total_packages: data.packages.length
-        };
-
-        for (const lesson of data.lessons) {
-
-            if (lesson.lesson_type === "learning") {
-                summary.total_lessons++;
-            }
-
-            if (lesson.lesson_type === "assessment") {
-                summary.total_assessments++;
-            }
-
-            summary.total_blocks +=
-                lesson.blocks.length;
-
-            summary.total_questions +=
-                lesson.questions.length;
-
-            for (const block of lesson.blocks) {
-                summary.total_asset_relationships +=
-                    block.assets.length;
-            }
-        }
-
-        return res.status(200).json({
-            success: true,
-            message: "SCORM version retrieved successfully",
-            data: {
-                ...data,
-                summary
-            }
-        });
-
-    } catch (error) {
-        return handleError(
-            res,
-            error,
-            "retrieve SCORM version"
+            "delete SCORM training"
         );
     }
 };

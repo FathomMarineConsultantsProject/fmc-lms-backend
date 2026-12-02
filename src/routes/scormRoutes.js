@@ -1,28 +1,28 @@
 import express from "express";
+
 import { requireAuth } from "../middleware/requireAuth.js";
 
 import {
-    // SECTION 1: COURSE MANAGEMENT
     createScormCourse,
     getScormCourses,
     getScormCourseById,
     updateScormCourse,
     duplicateScormCourse,
-    archiveScormCourse,
-
-    // SECTION 2: VERSION MANAGEMENT
-    getScormVersions,
-    createScormVersion,
-    getScormVersionById
-} from "../controller/scormCourseController.js";
+    deleteScormCourse
+} from "../controller/scormController.js";
 
 const router = express.Router();
 
-// Authentication middleware
+// =====================================================
+// AUTHENTICATION
+// =====================================================
+
 router.use(requireAuth);
 
 // =====================================================
-// SCORM AUTHOR AUTHORIZATION MIDDLEWARE
+// SCORM AUTHOR AUTHORIZATION
+// Superadmin: Role 1
+// Admin: Role 2
 // =====================================================
 
 const requireScormAuthor = (req, res, next) => {
@@ -31,7 +31,9 @@ const requireScormAuthor = (req, res, next) => {
     if (![1, 2].includes(roleId)) {
         return res.status(403).json({
             success: false,
-            message: "You do not have permission to manage SCORM training"
+
+            message:
+                "You do not have permission to manage SCORM training"
         });
     }
 
@@ -39,8 +41,10 @@ const requireScormAuthor = (req, res, next) => {
 };
 
 // =====================================================
-// SECTION 1: COURSE MANAGEMENT (6 APIs)
+// SECTION 1 — COURSE MANAGEMENT
 // =====================================================
+
+// 1. CREATE SCORM COURSE
 
 router.post(
     "/courses",
@@ -48,11 +52,15 @@ router.post(
     createScormCourse
 );
 
+// 2. GET ALL SCORM COURSES
+
 router.get(
     "/courses",
     requireScormAuthor,
     getScormCourses
 );
+
+// 3. GET SCORM COURSE BY ID
 
 router.get(
     "/courses/:courseId",
@@ -60,11 +68,15 @@ router.get(
     getScormCourseById
 );
 
+// 4. UPDATE SCORM COURSE
+
 router.patch(
     "/courses/:courseId",
     requireScormAuthor,
     updateScormCourse
 );
+
+// 5. DUPLICATE SCORM COURSE
 
 router.post(
     "/courses/:courseId/duplicate",
@@ -72,32 +84,12 @@ router.post(
     duplicateScormCourse
 );
 
-router.patch(
-    "/courses/:courseId/archive",
-    requireScormAuthor,
-    archiveScormCourse
-);
+// 6. DELETE SCORM COURSE
 
-// =====================================================
-// SECTION 2: VERSION MANAGEMENT (3 APIs)
-// =====================================================
-
-router.get(
-    "/courses/:courseId/versions",
+router.delete(
+    "/courses/:courseId",
     requireScormAuthor,
-    getScormVersions
-);
-
-router.post(
-    "/courses/:courseId/versions",
-    requireScormAuthor,
-    createScormVersion
-);
-
-router.get(
-    "/versions/:versionId",
-    requireScormAuthor,
-    getScormVersionById
+    deleteScormCourse
 );
 
 export { router };
