@@ -18,7 +18,7 @@ import {
     duplicateScormLesson,
     reorderScormLessons,
 
-    // SECTION 3 — BLOCK MANAGEMENT
+    //  BLOCK MANAGEMENT
 
     createScormBlock,
     updateScormBlock,
@@ -26,7 +26,7 @@ import {
     duplicateScormBlock,
     reorderScormBlocks,
 
-    // SECTION 5 — ASSET MANAGEMENT
+    // ASSET MANAGEMENT
 
     createScormAssetUploadUrl,
     confirmScormAssetUpload,
@@ -116,11 +116,7 @@ const requireScormAuthor = (req, res, next) => {
     next();
 };
 
-// =====================================================
-// SECTION 1 — COURSE MANAGEMENT
-// =====================================================
 
-// 1. CREATE SCORM COURSE
 
 router.post(
     "/courses",
@@ -128,7 +124,7 @@ router.post(
     createScormCourse
 );
 
-// 2. GET ALL SCORM COURSES
+
 
 router.get(
     "/courses",
@@ -136,7 +132,7 @@ router.get(
     getScormCourses
 );
 
-// 3. GET SCORM COURSE BY ID
+
 
 router.get(
     "/courses/:courseId",
@@ -144,7 +140,7 @@ router.get(
     getScormCourseById
 );
 
-// 4. UPDATE SCORM COURSE
+
 
 router.patch(
     "/courses/:courseId",
@@ -152,7 +148,7 @@ router.patch(
     updateScormCourse
 );
 
-// 5. DUPLICATE SCORM COURSE
+
 
 router.post(
     "/courses/:courseId/duplicate",
@@ -160,7 +156,7 @@ router.post(
     duplicateScormCourse
 );
 
-// 6. DELETE SCORM COURSE
+
 
 router.delete(
     "/courses/:courseId",
@@ -168,11 +164,7 @@ router.delete(
     deleteScormCourse
 );
 
-// =====================================================
-// SECTION 2 — LESSON MANAGEMENT
-// =====================================================
 
-// 7. CREATE SCORM LESSON
 
 router.post(
     "/courses/:courseId/lessons",
@@ -180,7 +172,7 @@ router.post(
     createScormLesson
 );
 
-// 8. UPDATE SCORM LESSON
+
 
 router.patch(
     "/lessons/:lessonId",
@@ -188,7 +180,7 @@ router.patch(
     updateScormLesson
 );
 
-// 9. DELETE SCORM LESSON
+
 
 router.delete(
     "/lessons/:lessonId",
@@ -196,7 +188,7 @@ router.delete(
     deleteScormLesson
 );
 
-// 10. DUPLICATE SCORM LESSON
+
 
 router.post(
     "/lessons/:lessonId/duplicate",
@@ -204,7 +196,7 @@ router.post(
     duplicateScormLesson
 );
 
-// 11. REORDER SCORM LESSONS
+
 
 router.patch(
     "/courses/:courseId/lessons/reorder",
@@ -212,11 +204,7 @@ router.patch(
     reorderScormLessons
 );
 
-// =====================================================
-// SECTION 3 — BLOCK MANAGEMENT
-// =====================================================
 
-// 12. CREATE SCORM BLOCK
 
 router.post(
     "/lessons/:lessonId/blocks",
@@ -224,7 +212,7 @@ router.post(
     createScormBlock
 );
 
-// 13. UPDATE SCORM BLOCK
+
 
 router.patch(
     "/blocks/:blockId",
@@ -232,7 +220,7 @@ router.patch(
     updateScormBlock
 );
 
-// 14. DELETE SCORM BLOCK
+
 
 router.delete(
     "/blocks/:blockId",
@@ -240,7 +228,7 @@ router.delete(
     deleteScormBlock
 );
 
-// 15. DUPLICATE SCORM BLOCK
+
 
 router.post(
     "/blocks/:blockId/duplicate",
@@ -248,7 +236,7 @@ router.post(
     duplicateScormBlock
 );
 
-// 16. REORDER SCORM BLOCKS
+
 
 router.patch(
     "/lessons/:lessonId/blocks/reorder",
@@ -257,11 +245,7 @@ router.patch(
 );
 
 
-// =====================================================
-// SECTION 5 — ASSET AND MEDIA MANAGEMENT
-// =====================================================
 
-// 18. GENERATE ASSET UPLOAD URL
 
 router.post(
     "/assets/upload-url",
@@ -269,7 +253,7 @@ router.post(
     createScormAssetUploadUrl
 );
 
-// 19. CONFIRM INITIAL OR REPLACEMENT UPLOAD
+
 
 router.post(
     "/assets/:assetId/confirm",
@@ -277,7 +261,7 @@ router.post(
     confirmScormAssetUpload
 );
 
-// 20. GET ALL ASSETS
+
 
 router.get(
     "/assets",
@@ -285,7 +269,7 @@ router.get(
     getScormAssets
 );
 
-// 21. GET ASSET BY ID
+
 
 router.get(
     "/assets/:assetId",
@@ -293,7 +277,7 @@ router.get(
     getScormAssetById
 );
 
-// 17. UPDATE EXISTING ASSET
+
 
 router.patch(
     "/assets/:assetId",
@@ -301,7 +285,7 @@ router.patch(
     updateScormAsset
 );
 
-// 22. DELETE ASSET
+
 
 router.delete(
     "/assets/:assetId",
@@ -309,11 +293,7 @@ router.delete(
     deleteScormAsset
 );
 
-// =====================================================
-// SECTION 6 — ASSESSMENT BUILDER
-// =====================================================
 
-// 23. CREATE SCORM QUESTION
 
 router.post(
     "/lessons/:lessonId/questions",
@@ -321,7 +301,7 @@ router.post(
     createScormQuestion
 );
 
-// 24. GET ALL SCORM QUESTIONS
+
 
 router.get(
     "/lessons/:lessonId/questions",
@@ -329,7 +309,7 @@ router.get(
     getScormQuestions
 );
 
-// 25. GET SCORM QUESTION BY ID
+
 
 router.get(
     "/questions/:questionId",
@@ -337,7 +317,7 @@ router.get(
     getScormQuestionById
 );
 
-// 26. UPDATE SCORM QUESTION
+
 
 router.patch(
     "/questions/:questionId",
@@ -345,7 +325,7 @@ router.patch(
     updateScormQuestion
 );
 
-// 27. DELETE SCORM QUESTION
+
 
 router.delete(
     "/questions/:questionId",
@@ -353,7 +333,7 @@ router.delete(
     deleteScormQuestion
 );
 
-// 28. REORDER SCORM QUESTIONS
+
 
 router.patch(
     "/lessons/:lessonId/questions/reorder",
@@ -361,7 +341,7 @@ router.patch(
     reorderScormQuestions
 );
 
-// 29. UPDATE ASSESSMENT SETTINGS
+
 
 router.patch(
     "/lessons/:lessonId/assessment-settings",
@@ -370,11 +350,7 @@ router.patch(
 );
 
 
-// =====================================================
-// SECTION 7 — COURSE VALIDATION
-// =====================================================
 
-// 31. VALIDATE SCORM COURSE
 
 router.post(
     "/courses/:courseId/validate",
@@ -383,12 +359,7 @@ router.post(
 );
 
 
-// =====================================================
-// SECTION 8 — SCORM PACKAGE GENERATION AND EXPORT
-// SYNCHRONOUS ZIP GENERATION
-// =====================================================
 
-// 32. GENERATE AND EXPORT SCORM PACKAGE
 
 router.post(
     "/courses/:courseId/export",
@@ -396,7 +367,7 @@ router.post(
     exportScormCourse
 );
 
-// 35. DOWNLOAD GENERATED SCORM PACKAGE
+
 
 router.get(
     "/packages/:packageId/download",
@@ -404,32 +375,28 @@ router.get(
     downloadScormPackage
 );
 
-// =====================================================
-// SECTION 10 — TRAINING ASSIGNMENT MANAGEMENT
-// =====================================================
 
-// 36. ASSIGN SCORM TRAINING
 
 router.post(
     "/assignments",
     createScormAssignment
 );
 
-// 37. GET SCORM ASSIGNMENTS
+
 
 router.get(
     "/assignments",
     getScormAssignments
 );
 
-// 38. GET MY ASSIGNED SCORM TRAINING
+
 
 router.get(
     "/assignments/my",
     getMyScormAssignments
 );
 
-// 39. CANCEL SCORM ASSIGNMENT
+
 
 router.patch(
     "/assignments/:assignmentId/cancel",
@@ -437,85 +404,78 @@ router.patch(
 );
 
 
-// =====================================================
-// SECTION 11 — LEARNER RUNTIME AND PROGRESS TRACKING
-// =====================================================
 
-// 40. START SCORM TRAINING ATTEMPT
 
 router.post(
     "/assignments/:assignmentId/start",
     startScormAttempt
 );
 
-// 41. RESUME SCORM TRAINING
+
 
 router.get(
     "/attempts/:attemptId/resume",
     resumeScormAttempt
 );
 
-// 42. SAVE LEARNER PROGRESS
+
 
 router.patch(
     "/attempts/:attemptId/progress",
     updateScormAttemptProgress
 );
 
-// 43. SUBMIT SCORM ASSESSMENT
+
 
 router.post(
     "/attempts/:attemptId/assessments/submit",
     submitScormAssessment
 );
 
-// 44. FINISH SCORM TRAINING
+
 
 router.post(
     "/attempts/:attemptId/finish",
     finishScormAttempt
 );
 
-// 45. START SCORM ASSESSMENT
+
 
 router.post(
     "/attempts/:attemptId/assessments/start",
     startScormAssessment
 );
 
-// 46. SUBMIT KNOWLEDGE CHECK
+
 
 router.post(
     "/attempts/:attemptId/knowledge-checks/:blockId/submit",
     submitScormKnowledgeCheck
 );
 
-// 47. UPDATE SESSION HEARTBEAT
+
 
 router.patch(
     "/sessions/:sessionId/heartbeat",
     updateScormSessionHeartbeat
 );
 
-// 48. END LEARNING SESSION
+
 
 router.post(
     "/sessions/:sessionId/end",
     endScormSession
 );
 
-// =====================================================
-// SECTION 12 — SCORM ANALYTICS
-// =====================================================
 
-// 49. GET SCORM TRAINING PERFORMANCE
+
 
 router.get(
     "/analytics/training-performance",
     getScormTrainingPerformance
 );
 
-// 50. GET SCORM INDIVIDUAL LEARNER RESULTS
+
 
 router.get(
     "/analytics/learner-results",
