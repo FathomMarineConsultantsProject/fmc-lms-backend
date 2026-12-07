@@ -46,7 +46,7 @@ import {
     deleteScormQuestion,
     reorderScormQuestions,
     updateScormAssessmentSettings,
-
+    checkScormAssessmentAnswer,
     // COURSE VALIDATION 
 
     validateScormCourse,
@@ -68,15 +68,15 @@ import {
 
     // LEARNER RUNTIME AND PROGRESS TRACKING
 
-startScormAttempt,
-resumeScormAttempt,
-updateScormAttemptProgress,
-submitScormAssessment,
-finishScormAttempt,
-startScormAssessment,
-submitScormKnowledgeCheck,
-updateScormSessionHeartbeat,
-endScormSession,
+    startScormAttempt,
+    resumeScormAttempt,
+    updateScormAttemptProgress,
+    submitScormAssessment,
+    finishScormAttempt,
+    startScormAssessment,
+    submitScormKnowledgeCheck,
+    updateScormSessionHeartbeat,
+    endScormSession,
 
 
 // =====================================================
@@ -504,6 +504,16 @@ router.patch(
 router.post(
     "/attempts/:attemptId/assessments/submit",
     submitScormAssessment
+);
+
+// =====================================================
+// CHECK INDIVIDUAL ASSESSMENT ANSWER
+// =====================================================
+
+router.post(
+    "/attempts/:attemptId/assessments/:assessmentAttemptId/answer",
+    requireScormLearner,
+    checkScormAssessmentAnswer
 );
 
 // 44. FINISH SCORM TRAINING

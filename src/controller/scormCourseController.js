@@ -3083,7 +3083,7 @@ const SCORM_QUESTION_FIELDS = [
 
 const SCORM_ASSESSMENT_DEFAULTS = {
     passing_percentage: 80,
-    maximum_attempts: 3,
+    maximum_attempts: null,
     shuffle_questions: true,
     shuffle_options: true,
     show_feedback: true,
@@ -3514,11 +3514,15 @@ function getScormAssessmentSettings(body, existing = {}) {
         );
     }
 
-    requireScormInteger(
-        settings.maximum_attempts,
-        "maximum_attempts",
-        100
-    );
+    // NULL represents unlimited assessment attempts.
+
+    if (settings.maximum_attempts !== null) {
+        requireScormInteger(
+            settings.maximum_attempts,
+            "maximum_attempts",
+            100
+        );
+    }
 
     for (const field of [
         "shuffle_questions",
@@ -3526,7 +3530,10 @@ function getScormAssessmentSettings(body, existing = {}) {
         "show_feedback"
     ]) {
         if (typeof settings[field] !== "boolean") {
-            throw apiError(400, `${field} must be boolean`);
+            throw apiError(
+                400,
+                `${field} must be boolean`
+            );
         }
     }
 
@@ -6625,7 +6632,8 @@ async function listScormAssignmentRecords(
             "user_id",
             "batch_id",
             "assignment_type",
-            "status"
+            "status",
+            ...(ownOnly ? ["include_assessments"] : [])
         ]
     );
 
@@ -6635,10 +6643,24 @@ async function listScormAssignmentRecords(
         offset
     } = getScormAssignmentPagination(query);
 
+    const includeAssessments =
+        ownOnly && query.include_assessments === "true";
+
+    if (
+        has(query, "include_assessments") &&
+        !["true", "false"].includes(
+            query.include_assessments
+        )
+    ) {
+        throw apiError(
+            400,
+            "include_assessments must be true or false"
+        );
+    }
+
     const params = [];
 
     const conditions = [
-
         addScormAssignmentScope(
             actor,
             params,
@@ -6648,7 +6670,6 @@ async function listScormAssignmentRecords(
     ];
 
     const addCondition = (column, value) => {
-
         params.push(value);
 
         conditions.push(
@@ -6662,25 +6683,21 @@ async function listScormAssignmentRecords(
 
     if (ownOnly) {
 
-        // Deleted courses remain available to
-        // managers for historical reporting,
-        // but not in the learner's library.
+        // Exclude deleted courses from learner library.
 
         conditions.push(
             "c.is_deleted = FALSE"
         );
 
-        // Prevent access to a former company's
-        // private course after a company transfer.
+        // Prevent access to private courses belonging
+        // to a former company.
 
         if (actor.roleId !== 1) {
-
             params.push(actor.companyId);
 
             conditions.push(`
                 (
                     c.company_id IS NULL
-
                     OR c.company_id = $${params.length}::uuid
                 )
             `);
@@ -6692,10 +6709,8 @@ async function listScormAssignmentRecords(
     // =============================================
 
     if (query.course_id !== undefined) {
-
         addCondition(
             "a.course_id",
-
             validateUUID(
                 query.course_id,
                 "course_id"
@@ -6708,10 +6723,8 @@ async function listScormAssignmentRecords(
     // =============================================
 
     if (query.company_id !== undefined) {
-
         addCondition(
             "a.company_id",
-
             validateUUID(
                 query.company_id,
                 "company_id"
@@ -6724,10 +6737,8 @@ async function listScormAssignmentRecords(
     // =============================================
 
     if (query.ship_id !== undefined) {
-
         addCondition(
             "a.ship_id",
-
             requireScormInteger(
                 Number(query.ship_id),
                 "ship_id"
@@ -6740,10 +6751,8 @@ async function listScormAssignmentRecords(
     // =============================================
 
     if (query.user_id !== undefined) {
-
         addCondition(
             "a.user_id",
-
             requireScormInteger(
                 Number(query.user_id),
                 "user_id"
@@ -6756,10 +6765,8 @@ async function listScormAssignmentRecords(
     // =============================================
 
     if (query.batch_id !== undefined) {
-
         addCondition(
             "a.batch_id",
-
             validateUUID(
                 query.batch_id,
                 "batch_id"
@@ -6792,25 +6799,15 @@ async function listScormAssignmentRecords(
 
     // =============================================
     // EFFECTIVE ASSIGNMENT STATUS
-    //
-    // An active assignment with a passed deadline
-    // is treated as expired without requiring a
-    // separate scheduled job.
     // =============================================
 
     const effectiveStatus = `
         CASE
-
             WHEN a.status = 'active'
-
             AND a.due_date IS NOT NULL
-
             AND a.due_date <= NOW()
-
             THEN 'expired'
-
             ELSE a.status
-
         END
     `;
 
@@ -6851,18 +6848,14 @@ async function listScormAssignmentRecords(
 
     return withTransaction(async client => {
 
-        await client.query(
-            `
+        await client.query(`
             SET TRANSACTION
-
                 ISOLATION LEVEL REPEATABLE READ,
-
                 READ ONLY
-            `
-        );
+        `);
 
         // =========================================
-        // GET TOTAL RECORD COUNT
+        // TOTAL ASSIGNMENT COUNT
         // =========================================
 
         const countResult = await client.query(
@@ -6884,7 +6877,7 @@ async function listScormAssignmentRecords(
         );
 
         // =========================================
-        // GET ASSIGNMENTS AND LATEST ATTEMPT
+        // GET ASSIGNMENTS AND ASSESSMENT HISTORY
         // =========================================
 
         const result = await client.query(
@@ -6941,6 +6934,76 @@ async function listScormAssignmentRecords(
                 ) AS total_time_seconds,
 
                 latest.last_accessed_at
+
+                ${
+                    includeAssessments
+                        ? `
+                        ,
+                        COALESCE(
+                            (
+                                SELECT jsonb_agg(
+
+                                    jsonb_build_object(
+
+                                        'assessment_attempt_id',
+                                        aa.assessment_attempt_id,
+
+                                        'attempt_number',
+                                        aa.attempt_number,
+
+                                        'status',
+                                        aa.status,
+
+                                        'score_percentage',
+                                        aa.score_percentage,
+
+                                        'submitted_at',
+                                        aa.submitted_at,
+
+                                        'correct_answers_count',
+                                        (
+                                            SELECT COUNT(*)::int
+
+                                            FROM public.scorm_responses r
+
+                                            WHERE
+                                                r.assessment_attempt_id =
+                                                aa.assessment_attempt_id
+
+                                            AND r.response_type =
+                                                'assessment'
+
+                                            AND r.result = 'correct'
+                                        ),
+
+                                        'total_questions',
+                                        jsonb_array_length(
+                                            aa.question_order
+                                        )
+                                    )
+
+                                    ORDER BY
+                                        aa.attempt_number DESC
+                                )
+
+                                FROM
+                                    public.scorm_assessment_attempts aa
+
+                                WHERE aa.attempt_id =
+                                    latest.attempt_id
+
+                                AND aa.status IN (
+                                    'passed',
+                                    'failed'
+                                )
+                            ),
+
+                            '[]'::jsonb
+
+                        ) AS assessment_history
+                        `
+                        : ""
+                }
 
             FROM public.scorm_assignments a
 
@@ -7001,9 +7064,7 @@ async function listScormAssignmentRecords(
             `,
             [
                 ...params,
-
                 limit,
-
                 offset
             ]
         );
@@ -7361,12 +7422,25 @@ function getScormSessionIdleSeconds(session) {
     );
 }
 
+// =====================================================
+// CHECK SIMPLIFIED ONLINE LEARNING MODE
+// =====================================================
+
+function isScormSimplifiedSession(session) {
+    return (
+        session?.device_info?.runtime_mode === "simplified"
+    );
+}
 
 // =====================================================
 // HELPER 6 — CHECK SESSION TIMEOUT
 // =====================================================
 
 function isScormSessionTimedOut(session) {
+
+    if (isScormSimplifiedSession(session)) {
+        return false;
+    }
 
     return (
         getScormSessionIdleSeconds(session) >=
@@ -7494,6 +7568,10 @@ async function openScormRuntimeSession(
     deviceInfo = {}
 ) {
 
+    // =============================================
+    // FIND EXISTING ACTIVE SESSION
+    // =============================================
+
     const existing = await client.query(
         `
         SELECT *
@@ -7511,24 +7589,111 @@ async function openScormRuntimeSession(
 
     const active = existing.rows[0];
 
-    if (active && !isScormSessionTimedOut(active)) {
+    const simplified =
+        deviceInfo.runtime_mode === "simplified";
+
+    // =============================================
+    // REUSE EXISTING SESSION
+    // =============================================
+
+    if (
+        active &&
+        !isScormSessionTimedOut(active) &&
+        (
+            (
+                !simplified &&
+                !isScormSimplifiedSession(active)
+            )
+            ||
+            (
+                simplified &&
+                isScormSimplifiedSession(active) &&
+                active.device_info?.launch_id ===
+                    deviceInfo.launch_id
+            )
+        )
+    ) {
         return {
             session: active,
             reused: true
         };
     }
 
-    // Close stale session without counting idle time.
+    // =============================================
+    // CLOSE PREVIOUS SIMPLIFIED SESSION
+    // =============================================
 
-    if (active) {
+    if (
+        simplified ||
+        isScormSimplifiedSession(active)
+    ) {
+
+        // A fresh launch invalidates unfinished
+        // assessments from previous sessions.
+        //
+        // Submitted assessment history is preserved.
+
+        await client.query(
+            `
+            UPDATE public.scorm_assessment_attempts
+
+            SET
+
+                status = 'cancelled',
+
+                submitted_at = clock_timestamp(),
+
+                checked_answers = '{}'::jsonb
+
+            WHERE attempt_id = $1
+
+            AND status = 'in_progress'
+            `,
+            [attemptId]
+        );
+
+        // Close all previous active sessions.
 
         await client.query(
             `
             UPDATE public.scorm_sessions
 
             SET
+
+                status = 'ended',
+
+                ended_at = clock_timestamp(),
+
+                exit_reason = 'learner_exit'
+
+            WHERE attempt_id = $1
+
+            AND status = 'active'
+            `,
+            [attemptId]
+        );
+    }
+
+    // =============================================
+    // LEGACY SESSION TIMEOUT
+    // =============================================
+
+    if (
+        active &&
+        !simplified &&
+        !isScormSimplifiedSession(active)
+    ) {
+
+        await client.query(
+            `
+            UPDATE public.scorm_sessions
+
+            SET
+
                 status = 'timed_out',
+
                 ended_at = NOW(),
+
                 exit_reason = 'heartbeat_timeout'
 
             WHERE session_id = $1
@@ -7536,6 +7701,10 @@ async function openScormRuntimeSession(
             [active.session_id]
         );
     }
+
+    // =============================================
+    // CREATE NEW LEARNING SESSION
+    // =============================================
 
     const inserted = await client.query(
         `
@@ -7594,6 +7763,10 @@ async function recordScormSessionTime(
     } = {}
 ) {
 
+    // =============================================
+    // VALIDATE SESSION STATUS
+    // =============================================
+
     if (session.status !== "active") {
         return session;
     }
@@ -7601,24 +7774,41 @@ async function recordScormSessionTime(
     const timedOut =
         isScormSessionTimedOut(session);
 
-    const creditedSeconds = (
-        allowCredit && !timedOut
-    )
+    // =============================================
+    // CALCULATE CREDITED DURATION
+    // =============================================
 
+    // Simplified sessions do not accumulate
+    // heartbeat-based learning duration.
+
+    const creditedSeconds = (
+        allowCredit &&
+        !timedOut &&
+        !isScormSimplifiedSession(session)
+    )
         ? Math.min(
             getScormSessionIdleSeconds(session),
             SCORM_MAX_HEARTBEAT_CREDIT_SECONDS
         )
-
         : 0;
+
+    // =============================================
+    // DETERMINE SESSION STATUS
+    // =============================================
 
     const status = timedOut
 
         ? "timed_out"
 
         : close
+
             ? "ended"
+
             : "active";
+
+    // =============================================
+    // UPDATE LEARNING SESSION
+    // =============================================
 
     const updated = await client.query(
         `
@@ -7632,13 +7822,23 @@ async function recordScormSessionTime(
             status = $3,
 
             last_heartbeat_at = CASE
-                WHEN $3 = 'active' THEN NOW()
+
+                WHEN $3 = 'active'
+
+                THEN NOW()
+
                 ELSE last_heartbeat_at
+
             END,
 
             ended_at = CASE
-                WHEN $3 = 'active' THEN NULL
+
+                WHEN $3 = 'active'
+
+                THEN NULL
+
                 ELSE NOW()
+
             END,
 
             exit_reason = $4
@@ -7660,6 +7860,10 @@ async function recordScormSessionTime(
         ]
     );
 
+    // =============================================
+    // UPDATE TRAINING ATTEMPT
+    // =============================================
+
     if (allowCredit && !timedOut) {
 
         await client.query(
@@ -7677,6 +7881,7 @@ async function recordScormSessionTime(
             `,
             [
                 session.attempt_id,
+
                 creditedSeconds
             ]
         );
@@ -8322,6 +8527,8 @@ async function cleanupScormInactiveAssessments(
 
             status = 'cancelled',
 
+            checked_answers = '{}'::jsonb,
+
             submitted_at = NOW(),
 
             duration_seconds = GREATEST(
@@ -8357,50 +8564,97 @@ async function cleanupScormInactiveAssessments(
 
         AND (
 
+            -- Assignment cancelled or inactive
+
             ass.status <> 'active'
+
+            -- Training already completed
 
             OR a.completion_status = 'completed'
 
+            -- Assignment expired
+
             OR (
                 ass.due_date IS NOT NULL
+
                 AND ass.due_date <= NOW()
             )
 
+            -- Course deleted
+
             OR c.is_deleted = TRUE
+
+            -- Learner no longer belongs to
+            -- the course's company
 
             OR (
                 c.company_id IS NOT NULL
+
                 AND u.company_id
                     IS DISTINCT FROM c.company_id
             )
 
-            OR aa.started_at +
+            -- =====================================
+            -- SIMPLIFIED ASSESSMENT CLEANUP
+            -- =====================================
 
-                make_interval(
-                    mins => CASE
+            OR (
+                aa.learning_session_id IS NOT NULL
 
-                        WHEN
-                            l.settings->>'time_limit_minutes'
-                            ~ '^[0-9]{1,4}$'
+                AND (
 
-                        THEN LEAST(
-                            1440,
+                    NOT EXISTS (
 
-                            GREATEST(
-                                1,
+                        SELECT 1
 
-                                (
-                                    l.settings->>'time_limit_minutes'
-                                )::INTEGER
-                            )
-                        )
+                        FROM public.scorm_sessions sess
 
-                        ELSE 1440
+                        WHERE sess.session_id =
+                            aa.learning_session_id
 
-                    END
+                        AND sess.status = 'active'
+                    )
+
+                    OR aa.started_at <=
+                        NOW() - INTERVAL '24 hours'
                 )
+            )
 
-                <= NOW()
+            -- =====================================
+            -- LEGACY ASSESSMENT TIMEOUT
+            -- =====================================
+
+            OR (
+                aa.learning_session_id IS NULL
+
+                AND aa.started_at +
+
+                    make_interval(
+                        mins => CASE
+
+                            WHEN
+                                l.settings->>'time_limit_minutes'
+                                ~ '^[0-9]{1,4}$'
+
+                            THEN LEAST(
+                                1440,
+
+                                GREATEST(
+                                    1,
+
+                                    (
+                                        l.settings->>'time_limit_minutes'
+                                    )::INTEGER
+                                )
+                            )
+
+                            ELSE 1440
+
+                        END
+                    )
+
+                    <= NOW()
+            )
         )
         `,
         [lessonId]
@@ -8810,9 +9064,17 @@ async function closeScormAssignmentRuntime(
     reason = "assignment_cancelled"
 ) {
 
+    // =============================================
+    // VALIDATE ASSIGNMENT IDS
+    // =============================================
+
     if (!assignmentIds.length) {
         return;
     }
+
+    // =============================================
+    // CLOSE ACTIVE LEARNING SESSIONS
+    // =============================================
 
     await client.query(
         `
@@ -8836,9 +9098,14 @@ async function closeScormAssignmentRuntime(
         `,
         [
             assignmentIds,
+
             reason
         ]
     );
+
+    // =============================================
+    // CANCEL UNFINISHED ASSESSMENT ATTEMPTS
+    // =============================================
 
     await client.query(
         `
@@ -8847,6 +9114,8 @@ async function closeScormAssignmentRuntime(
         SET
 
             status = 'cancelled',
+
+            checked_answers = '{}'::jsonb,
 
             submitted_at = NOW(),
 
@@ -10461,13 +10730,94 @@ export const getScormCourses = async (req, res) => {
     }
 };
 
+async function attachScormLearnerCoverUrls(rows) {
 
+    const ids = [
+        ...new Set(
+            rows
+                .filter(row => row.cover_asset_id)
+                .map(row => row.course_id)
+        )
+    ];
+
+    // Courses without a cover image.
+
+    if (!ids.length) {
+        return rows.map(row => ({
+            ...row,
+            cover_url: null
+        }));
+    }
+
+    // Retrieve authorized course cover assets.
+
+    const result = await db.query(
+        `
+        SELECT
+            c.course_id,
+            a.*
+
+        FROM public.scorm_courses c
+
+        JOIN public.scorm_assets a
+            ON a.asset_id = c.cover_asset_id
+
+        WHERE c.course_id = ANY($1::uuid[])
+
+        AND c.is_deleted = FALSE
+
+        AND a.status = 'ready'
+
+        AND a.asset_type = 'image'
+
+        AND (
+            a.company_id IS NULL
+            OR a.company_id = c.company_id
+        )
+        `,
+        [ids]
+    );
+
+    const urls = new Map();
+
+    // Generate signed URLs in parallel.
+
+    await Promise.all(
+        result.rows.map(async asset => {
+
+            try {
+
+                const signed =
+                    await generateScormAssetViewUrl(asset);
+
+                urls.set(
+                    asset.course_id,
+                    signed.viewUrl
+                );
+
+            } catch (error) {
+
+                console.warn(
+                    "[SCORM] Cover image signing failed",
+                    asset.course_id,
+                    error.message
+                );
+            }
+        })
+    );
+
+    // Attach signed URL to each course.
+
+    return rows.map(row => ({
+        ...row,
+
+        cover_url:
+            urls.get(row.course_id) ?? null
+    }));
+}
 export const getAvailableScormCourses = async (req, res) => {
     try {
-        const actor = await getScormAssignmentActor(
-            req,
-            false
-        );
+        const actor = await getScormAssignmentActor(req, false);
 
         const params = [];
 
@@ -10477,6 +10827,7 @@ export const getAvailableScormCourses = async (req, res) => {
         );
 
         params.push(actor.companyId);
+
         const companyParam = `$${params.length}`;
 
         const result = await db.query(
@@ -10512,8 +10863,9 @@ export const getAvailableScormCourses = async (req, res) => {
             WHERE c.is_deleted = FALSE
             AND ${scope}
 
-            ORDER BY c.updated_at DESC,
-                     c.course_id
+            ORDER BY
+                c.updated_at DESC,
+                c.course_id
             `,
             params
         );
@@ -10524,7 +10876,7 @@ export const getAvailableScormCourses = async (req, res) => {
             success: true,
             message: "Available training retrieved successfully",
             count: result.rows.length,
-            data: result.rows
+            data: await attachScormLearnerCoverUrls(result.rows)
         });
 
     } catch (error) {
@@ -17069,68 +17421,477 @@ export const getScormAssignments = async (req, res) => {
 // - Score percentage
 // - Total learning time
 // =====================================================
+async function listScormGroupedCourses(actor, query) {
 
-export const getMyScormAssignments = async (req, res) => {
+    // =====================================================
+    // STEP 1 — VALIDATE QUERY PARAMETERS
+    // =====================================================
 
-    try {
+    rejectUnknownFields(query, [
+        "group_by",
+        "page",
+        "limit",
+        "status",
+        "course_id"
+    ]);
 
-        // =============================================
-        // STEP 1: VALIDATE AUTHENTICATED USER
-        //
-        // Manager permission is not required.
-        // All four supported roles can access
-        // their own training.
-        // =============================================
+    const {
+        page,
+        limit,
+        offset
+    } = getScormAssignmentPagination(query);
 
-        const actor =
-            await getScormAssignmentActor(
+    const status = query.status ?? "all";
 
-                req,
+    if (
+        ![
+            "all",
+            ...SCORM_ASSIGNMENT_STATUSES
+        ].includes(status)
+    ) {
+        throw apiError(
+            400,
+            "Invalid assignment status"
+        );
+    }
 
-                false
+    const courseId =
+        query.course_id === undefined
+
+            ? null
+
+            : validateUUID(
+                query.course_id,
+                "course_id"
             );
 
-        // =============================================
-        // STEP 2: RETRIEVE OWN ASSIGNMENTS
-        // =============================================
+    const params = [
+        actor.userId,
+        actor.companyId,
+        actor.roleId,
+        courseId,
+        status
+    ];
 
-        const result =
-            await listScormAssignmentRecords(
+    // =====================================================
+    // STEP 2 — BUILD GROUPED COURSE QUERY
+    // =====================================================
 
+    const cte = `
+
+        WITH scoped AS (
+
+            SELECT
+
+                a.assignment_id,
+
+                a.course_id,
+
+                a.assigned_at,
+
+                a.completed_at,
+
+                c.title AS course_title,
+
+                c.description AS course_description,
+
+                c.category,
+
+                c.cover_asset_id,
+
+                CASE
+
+                    WHEN a.status = 'active'
+
+                    AND a.due_date <= NOW()
+
+                    THEN 'expired'
+
+                    ELSE a.status
+
+                END AS effective_status,
+
+                t.attempt_id,
+
+                COALESCE(
+                    t.completion_status,
+                    'not_started'
+                ) AS completion_status,
+
+                t.success_status,
+
+                t.score_percentage
+
+            FROM public.scorm_assignments a
+
+            JOIN public.scorm_courses c
+                ON c.course_id = a.course_id
+
+            LEFT JOIN LATERAL (
+
+                SELECT
+
+                    attempt_id,
+
+                    completion_status,
+
+                    success_status,
+
+                    score_percentage
+
+                FROM public.scorm_attempts
+
+                WHERE assignment_id = a.assignment_id
+
+                ORDER BY attempt_number DESC
+
+                LIMIT 1
+
+            ) t ON TRUE
+
+            WHERE a.user_id = $1
+
+            AND c.is_deleted = FALSE
+
+            AND (
+
+                $3::int = 1
+
+                OR c.company_id IS NULL
+
+                OR c.company_id = $2::uuid
+
+            )
+
+            AND (
+
+                $4::uuid IS NULL
+
+                OR c.course_id = $4::uuid
+
+            )
+
+        ),
+
+        -- =================================================
+        -- SELECT CURRENT ASSIGNMENT FOR EACH COURSE
+        -- Prioritize an active assignment.
+        -- =================================================
+
+        latest AS (
+
+            SELECT DISTINCT ON (course_id) *
+
+            FROM scoped
+
+            ORDER BY
+
+                course_id,
+
+                (effective_status = 'active') DESC,
+
+                assigned_at DESC,
+
+                assignment_id DESC
+
+        ),
+
+        -- =================================================
+        -- GET MOST RECENT COMPLETED TRAINING
+        -- =================================================
+
+        last_completed AS (
+
+            SELECT DISTINCT ON (course_id)
+
+                course_id,
+
+                assignment_id,
+
+                attempt_id,
+
+                score_percentage,
+
+                completed_at
+
+            FROM scoped
+
+            WHERE effective_status = 'completed'
+
+            ORDER BY
+
+                course_id,
+
+                completed_at DESC NULLS LAST,
+
+                assigned_at DESC,
+
+                assignment_id DESC
+
+        ),
+
+        -- =================================================
+        -- CALCULATE COURSE-LEVEL STATISTICS
+        -- =================================================
+
+        stats AS (
+
+            SELECT
+
+                course_id,
+
+                COUNT(*)::int
+                    AS total_assignments,
+
+                COUNT(attempt_id)::int
+                    AS total_training_attempts,
+
+                COUNT(*) FILTER (
+
+                    WHERE effective_status = 'completed'
+
+                )::int
+                    AS completed_training_attempts,
+
+                MAX(score_percentage) FILTER (
+
+                    WHERE effective_status = 'completed'
+
+                ) AS best_completed_score
+
+            FROM scoped
+
+            GROUP BY course_id
+
+        ),
+
+        -- =================================================
+        -- ASSEMBLE GROUPED COURSE RECORD
+        -- =================================================
+
+        grouped AS (
+
+            SELECT
+
+                latest.*,
+
+                stats.total_assignments,
+
+                stats.total_training_attempts,
+
+                stats.completed_training_attempts,
+
+                stats.best_completed_score,
+
+                last_completed.assignment_id
+                    AS latest_completed_assignment_id,
+
+                last_completed.attempt_id
+                    AS latest_completed_attempt_id,
+
+                last_completed.score_percentage
+                    AS latest_completed_score,
+
+                last_completed.completed_at
+                    AS latest_completed_at,
+
+                la.status
+                    AS latest_assessment_status,
+
+                la.score_percentage
+                    AS latest_assessment_score,
+
+                la.total_questions
+                    AS latest_total_questions,
+
+                la.correct_answers_count
+                    AS latest_correct_answers_count
+
+            FROM latest
+
+            JOIN stats USING (course_id)
+
+            LEFT JOIN last_completed USING (course_id)
+
+            LEFT JOIN LATERAL (
+
+                SELECT
+
+                    aa.status,
+
+                    aa.score_percentage,
+
+                    jsonb_array_length(
+                        aa.question_order
+                    ) AS total_questions,
+
+                    (
+
+                        SELECT COUNT(*)::int
+
+                        FROM public.scorm_responses r
+
+                        WHERE r.assessment_attempt_id =
+                            aa.assessment_attempt_id
+
+                        AND r.response_type = 'assessment'
+
+                        AND r.result = 'correct'
+
+                    ) AS correct_answers_count
+
+                FROM public.scorm_assessment_attempts aa
+
+                WHERE aa.attempt_id = latest.attempt_id
+
+                AND aa.status IN (
+                    'passed',
+                    'failed'
+                )
+
+                ORDER BY
+
+                    aa.submitted_at DESC NULLS LAST,
+
+                    aa.attempt_number DESC
+
+                LIMIT 1
+
+            ) la ON TRUE
+
+            WHERE $5 = 'all'
+
+            OR latest.effective_status = $5
+
+        )
+
+    `;
+
+    // =====================================================
+    // STEP 3 — EXECUTE PAGINATED QUERY
+    // =====================================================
+
+    const result = await withTransaction(async client => {
+
+        await client.query(
+            `
+            SET TRANSACTION
+                ISOLATION LEVEL REPEATABLE READ,
+                READ ONLY
+            `
+        );
+
+        // Count unique courses.
+
+        const countResult = await client.query(
+            `
+            ${cte}
+
+            SELECT COUNT(*)::int AS total
+
+            FROM grouped
+            `,
+            params
+        );
+
+        const total = Number(
+            countResult.rows[0].total
+        );
+
+        // Retrieve current page.
+
+        const records = await client.query(
+            `
+            ${cte}
+
+            SELECT *
+
+            FROM grouped
+
+            ORDER BY
+
+                assigned_at DESC,
+
+                course_id
+
+            LIMIT $6
+
+            OFFSET $7
+            `,
+            [
+                ...params,
+                limit,
+                offset
+            ]
+        );
+
+        return {
+
+            count: records.rows.length,
+
+            total,
+
+            page,
+
+            limit,
+
+            total_pages: Math.ceil(
+                total / limit
+            ),
+
+            data: records.rows
+        };
+    });
+
+    // =====================================================
+    // STEP 4 — ATTACH COURSE COVER IMAGES
+    // =====================================================
+
+    return {
+
+        ...result,
+
+        data: await attachScormLearnerCoverUrls(
+            result.data
+        )
+    };
+}
+export const getMyScormAssignments = async (req, res) => {
+    try {
+        const actor = await getScormAssignmentActor(req, false);
+
+        if (
+            has(req.query, "group_by") &&
+            req.query.group_by !== "course"
+        ) {
+            throw apiError(400, "group_by must be course");
+        }
+
+        const result = req.query.group_by === "course"
+
+            ? await listScormGroupedCourses(
                 actor,
+                req.query
+            )
 
+            : await listScormAssignmentRecords(
+                actor,
                 req.query,
-
                 true
             );
 
-        // =============================================
-        // STEP 3: RETURN ASSIGNMENTS
-        // =============================================
-
-        res.set(
-            "Cache-Control",
-            "no-store"
-        );
+        res.set("Cache-Control", "no-store");
 
         return res.status(200).json({
-
             success: true,
-
-            message:
-                "Your SCORM assignments retrieved successfully",
-
+            message: "Your SCORM assignments retrieved successfully",
             ...result
         });
 
     } catch (error) {
-
         return handleError(
-
             res,
-
             error,
-
             "retrieve my SCORM assignments"
         );
     }
@@ -17406,7 +18167,6 @@ export const startScormAttempt = scormRuntimeHandler(
     "start SCORM attempt",
 
     async (req, actor) => {
-
         const assignmentId = validateUUID(
             req.params.assignmentId,
             "assignment ID"
@@ -17414,7 +18174,26 @@ export const startScormAttempt = scormRuntimeHandler(
 
         const body = validateBody(req.body ?? {});
 
-        rejectUnknownFields(body, ["device_info"]);
+        rejectUnknownFields(body, [
+            "device_info",
+            "runtime_mode",
+            "launch_id"
+        ]);
+
+        const mode = body.runtime_mode ?? "legacy";
+
+        if (!["legacy", "simplified"].includes(mode)) {
+            throw apiError(400, "Invalid runtime_mode");
+        }
+
+        if (mode === "simplified") {
+            validateUUID(body.launch_id, "launch_id");
+        } else if (has(body, "launch_id")) {
+            throw apiError(
+                400,
+                "launch_id requires simplified mode"
+            );
+        }
 
         const deviceInfo = getScormDeviceInfo(
             body.device_info ?? {}
@@ -17424,26 +18203,24 @@ export const startScormAttempt = scormRuntimeHandler(
 
             // STEP 1: Verify assignment ownership.
 
-            const context =
-                await lockScormRuntimeAssignment(
-                    client,
-                    actor,
-                    assignmentId
-                );
+            const context = await lockScormRuntimeAssignment(
+                client,
+                actor,
+                assignmentId
+            );
 
             assertScormRuntimeActive(context);
 
             const { course } = context;
 
-            // STEP 2: Validate course content.
+            // STEP 2: Validate training content.
 
             const content = await loadScormCourseContent(
                 client,
                 course.course_id
             );
 
-            const report =
-                buildScormValidationReport(content);
+            const report = buildScormValidationReport(content);
 
             if (!report.valid) {
                 return {
@@ -17452,6 +18229,24 @@ export const startScormAttempt = scormRuntimeHandler(
                     message: "Training content is invalid",
                     data: report
                 };
+            }
+
+            if (
+                mode === "simplified" &&
+                (
+                    content.lessons.filter(
+                        lesson => lesson.lesson_type === "assessment"
+                    ).length !== 1 ||
+
+                    !content.lessons.some(
+                        lesson => lesson.lesson_type === "learning"
+                    )
+                )
+            ) {
+                throw apiError(
+                    422,
+                    "Simplified training requires learning lessons and exactly one final assessment"
+                );
             }
 
             // STEP 3: Retrieve existing attempt.
@@ -17472,19 +18267,16 @@ export const startScormAttempt = scormRuntimeHandler(
 
             const reusedAttempt = Boolean(attempt);
 
-            if (
-                attempt?.completion_status === "completed"
-            ) {
+            if (attempt?.completion_status === "completed") {
                 throw apiError(
                     409,
                     "Training has already been completed"
                 );
             }
 
-            // STEP 4: Create or resume attempt.
+            // STEP 4: Create or reuse training attempt.
 
             if (!attempt) {
-
                 const inserted = await client.query(
                     `
                     INSERT INTO public.scorm_attempts (
@@ -17530,20 +18322,16 @@ export const startScormAttempt = scormRuntimeHandler(
                 attempt = inserted.rows[0];
 
             } else {
-
                 const updated = await client.query(
                     `
                     UPDATE public.scorm_attempts
                     SET
                         completion_status = 'incomplete',
-
                         started_at = COALESCE(
                             started_at,
                             clock_timestamp()
                         ),
-
                         last_accessed_at = clock_timestamp()
-
                     WHERE attempt_id = $1
                     RETURNING *
                     `,
@@ -17553,14 +18341,23 @@ export const startScormAttempt = scormRuntimeHandler(
                 attempt = updated.rows[0];
             }
 
-            // STEP 5: Create or reuse active session.
+            // STEP 5: Open learning session.
 
-            const sessionResult =
-                await openScormRuntimeSession(
-                    client,
-                    attempt.attempt_id,
-                    deviceInfo
-                );
+            const sessionResult = await openScormRuntimeSession(
+                client,
+                attempt.attempt_id,
+
+                mode === "simplified"
+                    ? {
+                        ...deviceInfo,
+                        runtime_mode: "simplified",
+                        launch_id: validateUUID(
+                            body.launch_id,
+                            "launch_id"
+                        )
+                    }
+                    : deviceInfo
+            );
 
             // STEP 6: Return attempt and session.
 
@@ -17578,9 +18375,13 @@ export const startScormAttempt = scormRuntimeHandler(
                     assignment_id: assignmentId,
                     course_id: course.course_id,
                     course_title: course.title,
+
                     attempt,
+
                     session: sessionResult.session,
+
                     reused_attempt: reusedAttempt,
+
                     reused_session: sessionResult.reused,
 
                     heartbeat_interval_seconds:
@@ -17604,7 +18405,6 @@ export const resumeScormAttempt = scormRuntimeHandler(
     "resume SCORM attempt",
 
     async (req, actor) => {
-
         const attemptId = validateUUID(
             req.params.attemptId,
             "attempt ID"
@@ -17614,12 +18414,11 @@ export const resumeScormAttempt = scormRuntimeHandler(
 
             // STEP 1: Verify attempt ownership.
 
-            const context =
-                await lockScormRuntimeAttempt(
-                    client,
-                    actor,
-                    attemptId
-                );
+            const context = await lockScormRuntimeAttempt(
+                client,
+                actor,
+                attemptId
+            );
 
             const {
                 attempt,
@@ -17627,23 +18426,18 @@ export const resumeScormAttempt = scormRuntimeHandler(
                 course
             } = context;
 
-            // Completed training can be reviewed.
-
-            if (
-                attempt.completion_status !== "completed"
-            ) {
+            if (attempt.completion_status !== "completed") {
                 assertScormRuntimeActive(context);
             }
 
-            // STEP 2: Retrieve current course content.
+            // STEP 2: Retrieve course content.
 
             const content = await loadScormCourseContent(
                 client,
                 course.course_id
             );
 
-            const report =
-                buildScormValidationReport(content);
+            const report = buildScormValidationReport(content);
 
             if (!report.valid) {
                 return {
@@ -17665,8 +18459,7 @@ export const resumeScormAttempt = scormRuntimeHandler(
                 [attemptId]
             );
 
-            let session =
-                sessionResult.rows[0] ?? null;
+            let session = sessionResult.rows[0] ?? null;
 
             if (
                 session &&
@@ -17678,28 +18471,46 @@ export const resumeScormAttempt = scormRuntimeHandler(
                 session = null;
             }
 
-            // STEP 4: Calculate current progress.
+            // STEP 4: Prepare runtime progress.
 
-            const progress =
-                attempt.completion_status === "completed"
+            let progress;
 
-                    ? {
-                        progress_percentage:
-                            Number(attempt.progress_percentage),
+            if (attempt.completion_status === "completed") {
 
-                        score_percentage:
-                            attempt.score_percentage == null
-                                ? null
-                                : Number(attempt.score_percentage),
+                progress = {
+                    progress_percentage:
+                        Number(attempt.progress_percentage),
 
-                        ready_to_complete: true,
-                        pending_items: []
-                    }
+                    score_percentage:
+                        attempt.score_percentage == null
+                            ? null
+                            : Number(attempt.score_percentage),
 
-                    : await calculateScormRuntimeProgress(
-                        client,
-                        attempt
-                    );
+                    ready_to_complete: true,
+                    pending_items: []
+                };
+
+            } else if (isScormSimplifiedSession(session)) {
+
+                progress = {
+                    progress_percentage: 0,
+                    score_percentage: null,
+                    ready_to_complete: false,
+                    pending_items: [],
+                    completed_lesson_ids: [],
+                    total_required_items: 0,
+                    total_completed_items: 0,
+                    total_required_assessments: 1,
+                    passed_assessments: 0
+                };
+
+            } else {
+
+                progress = await calculateScormRuntimeProgress(
+                    client,
+                    attempt
+                );
+            }
 
             return {
                 attempt,
@@ -17719,16 +18530,13 @@ export const resumeScormAttempt = scormRuntimeHandler(
             };
         }
 
-        // STEP 5: Prepare learner-safe content.
-        // Correct answers are excluded.
-        // Signed S3 viewing URLs are generated.
+        // STEP 5: Sanitize learner-facing content.
 
-        const learnerContent =
-            await buildScormLearnerContent(
-                result.content
-            );
+        const learnerContent = await buildScormLearnerContent(
+            result.content
+        );
 
-        // STEP 6: Return saved training state.
+        // STEP 6: Return training content and runtime state.
 
         return {
             message: "Training content retrieved successfully",
@@ -17737,13 +18545,14 @@ export const resumeScormAttempt = scormRuntimeHandler(
                 assignment: result.assignment,
                 attempt: result.attempt,
                 session: result.session,
+
                 course: learnerContent,
+
                 progress: result.progress,
 
                 requires_new_session:
                     !result.session &&
-                    result.attempt.completion_status !==
-                        "completed",
+                    result.attempt.completion_status !== "completed",
 
                 heartbeat_interval_seconds:
                     SCORM_HEARTBEAT_INTERVAL_SECONDS
@@ -17762,7 +18571,6 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
     "update SCORM attempt progress",
 
     async (req, actor) => {
-
         const attemptId = validateUUID(
             req.params.attemptId,
             "attempt ID"
@@ -17770,49 +18578,54 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
 
         const body = validateBody(req.body);
 
-        rejectUnknownFields(
-            body,
-            [
-                "session_id",
-                "last_lesson_id",
-                "last_block_id",
-                "lesson_location",
-                "completed_block_ids",
-                "suspend_data"
-            ]
-        );
+        rejectUnknownFields(body, [
+            "session_id",
+            "last_lesson_id",
+            "last_block_id",
+            "lesson_location",
+            "completed_block_ids",
+            "suspend_data"
+        ]);
 
         return withTransaction(async client => {
 
-            // STEP 1: Verify learner attempt and session.
+            // STEP 1: Verify attempt and session.
 
-            const context =
-                await lockScormRuntimeAttempt(
-                    client,
-                    actor,
-                    attemptId
-                );
+            const context = await lockScormRuntimeAttempt(
+                client,
+                actor,
+                attemptId
+            );
 
             assertScormRuntimeActive(context);
 
             const { course, attempt } = context;
 
-            await requireScormActiveSession(
+            const session = await requireScormActiveSession(
                 client,
                 attemptId,
                 body.session_id
             );
 
-            // STEP 2: Validate saved bookmark.
+            // Simplified mode does not save incremental progress.
+
+            if (isScormSimplifiedSession(session)) {
+                throw apiError(
+                    409,
+                    "Incremental progress is disabled in simplified mode"
+                );
+            }
+
+            // STEP 2: Validate bookmark.
 
             let lessonId = attempt.last_lesson_id;
-
             let blockId = attempt.last_block_id;
 
             if (has(body, "last_lesson_id")) {
-
                 lessonId = body.last_lesson_id === null
+
                     ? null
+
                     : validateUUID(
                         body.last_lesson_id,
                         "last_lesson_id"
@@ -17824,9 +18637,10 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
             }
 
             if (has(body, "last_block_id")) {
-
                 blockId = body.last_block_id === null
+
                     ? null
+
                     : validateUUID(
                         body.last_block_id,
                         "last_block_id"
@@ -17842,17 +18656,13 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
             }
 
             if (blockId) {
-
                 const block = await getScormRuntimeBlock(
                     client,
                     course.course_id,
                     blockId
                 );
 
-                if (
-                    !lessonId ||
-                    block.lesson_id !== lessonId
-                ) {
+                if (!lessonId || block.lesson_id !== lessonId) {
                     throw apiError(
                         400,
                         "Block does not belong to the selected lesson"
@@ -17865,16 +18675,11 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
             const allowed = await client.query(
                 `
                 SELECT b.block_id
-
                 FROM public.scorm_blocks b
-
                 JOIN public.scorm_lessons l
                     ON l.lesson_id = b.lesson_id
-
                 WHERE l.course_id = $1
-
                 AND l.lesson_type = 'learning'
-
                 AND b.block_type <> 'knowledge_check'
                 `,
                 [course.course_id]
@@ -17883,8 +18688,6 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
             const allowedIds = new Set(
                 allowed.rows.map(row => row.block_id)
             );
-
-            // Retain previously completed blocks.
 
             const completedIds = new Set(
                 (
@@ -17896,10 +18699,8 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
             // STEP 4: Validate newly completed blocks.
 
             if (has(body, "completed_block_ids")) {
-
                 if (
                     !Array.isArray(body.completed_block_ids) ||
-
                     body.completed_block_ids.length >
                         SCORM_MAX_PROGRESS_BLOCKS
                 ) {
@@ -17910,7 +18711,6 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
                 }
 
                 for (const value of body.completed_block_ids) {
-
                     const id = validateUUID(
                         value,
                         "completed block ID"
@@ -17927,10 +18727,7 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
                 }
             }
 
-            if (
-                completedIds.size >
-                    SCORM_MAX_PROGRESS_BLOCKS
-            ) {
+            if (completedIds.size > SCORM_MAX_PROGRESS_BLOCKS) {
                 throw apiError(
                     413,
                     "Maximum saved block count exceeded"
@@ -17944,36 +18741,33 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
                 completed_block_ids: [...completedIds]
             };
 
-            const lessonLocation =
-                has(body, "lesson_location")
+            const lessonLocation = has(body, "lesson_location")
 
-                    ? validateText(
-                        body.lesson_location,
-                        "lesson_location",
-                        2000,
-                        true
-                    )
+                ? validateText(
+                    body.lesson_location,
+                    "lesson_location",
+                    2000,
+                    true
+                )
 
-                    : attempt.lesson_location;
+                : attempt.lesson_location;
 
-            const suspendData =
-                has(body, "suspend_data")
+            const suspendData = has(body, "suspend_data")
 
-                    ? validateText(
-                        body.suspend_data,
-                        "suspend_data",
-                        16000,
-                        true
-                    )
+                ? validateText(
+                    body.suspend_data,
+                    "suspend_data",
+                    16000,
+                    true
+                )
 
-                    : attempt.suspend_data;
+                : attempt.suspend_data;
 
-            // STEP 6: Save bookmark and progress.
+            // STEP 6: Save progress for legacy runtime.
 
             const saved = await client.query(
                 `
                 UPDATE public.scorm_attempts
-
                 SET
                     last_lesson_id = $2,
                     last_block_id = $3,
@@ -17981,9 +18775,7 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
                     suspend_data = $5,
                     progress_data = $6::jsonb,
                     last_accessed_at = clock_timestamp()
-
                 WHERE attempt_id = $1
-
                 RETURNING *
                 `,
                 [
@@ -17996,13 +18788,12 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
                 ]
             );
 
-            // STEP 7: Calculate progress on backend.
+            // STEP 7: Recalculate progress.
 
-            const result =
-                await saveScormCalculatedProgress(
-                    client,
-                    saved.rows[0]
-                );
+            const result = await saveScormCalculatedProgress(
+                client,
+                saved.rows[0]
+            );
 
             return {
                 message: "Training progress saved successfully",
@@ -18017,12 +18808,966 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
 // 43. SUBMIT SCORM ASSESSMENT
 // POST /attempts/:attemptId/assessments/submit
 // =====================================================
+async function lockScormSimplifiedAssessment(
+    client,
+    context,
+    assessmentId,
+    sessionId
+) {
 
+    const result = await client.query(
+        `
+        SELECT *
+
+        FROM public.scorm_assessment_attempts
+
+        WHERE assessment_attempt_id = $1
+
+        AND attempt_id = $2
+
+        AND course_id = $3
+
+        AND learning_session_id = $4
+
+        FOR UPDATE
+        `,
+        [
+            assessmentId,
+
+            context.attempt.attempt_id,
+
+            context.course.course_id,
+
+            sessionId
+        ]
+    );
+
+    if (!result.rows.length) {
+
+        throw apiError(
+            404,
+            "Assessment not found in this learning session"
+        );
+    }
+
+    return result.rows[0];
+}
+export const checkScormAssessmentAnswer =
+    scormRuntimeHandler(
+
+        "check SCORM assessment answer",
+
+        async (req, actor) => {
+
+            // =============================================
+            // STEP 1 — VALIDATE REQUEST PARAMETERS
+            // =============================================
+
+            const attemptId = validateUUID(
+                req.params.attemptId,
+                "attempt ID"
+            );
+
+            const assessmentId = validateUUID(
+                req.params.assessmentAttemptId,
+                "assessment attempt ID"
+            );
+
+            const body = validateBody(req.body);
+
+            rejectUnknownFields(body, [
+                "session_id",
+                "question_id",
+                "selected_option_ids"
+            ]);
+
+            const questionId = validateUUID(
+                body.question_id,
+                "question_id"
+            );
+
+            return withTransaction(async client => {
+
+                // =========================================
+                // STEP 2 — VALIDATE TRAINING ATTEMPT
+                // =========================================
+
+                const context =
+                    await lockScormRuntimeAttempt(
+                        client,
+                        actor,
+                        attemptId
+                    );
+
+                assertScormRuntimeActive(context);
+
+                // =========================================
+                // STEP 3 — VALIDATE LEARNING SESSION
+                // =========================================
+
+                const session =
+                    await requireScormActiveSession(
+                        client,
+                        attemptId,
+                        body.session_id
+                    );
+
+                if (!isScormSimplifiedSession(session)) {
+
+                    throw apiError(
+                        409,
+                        "Check Answer requires simplified runtime mode"
+                    );
+                }
+
+                // =========================================
+                // STEP 4 — LOCK ASSESSMENT ATTEMPT
+                // =========================================
+
+                const aa =
+                    await lockScormSimplifiedAssessment(
+                        client,
+                        context,
+                        assessmentId,
+                        session.session_id
+                    );
+
+                if (aa.status !== "in_progress") {
+
+                    throw apiError(
+                        409,
+                        "Assessment is no longer active"
+                    );
+                }
+
+                // =========================================
+                // STEP 5 — RETRIEVE QUESTIONS
+                // =========================================
+
+                const questions =
+                    await getScormRuntimeQuestions(
+                        client,
+                        aa.lesson_id
+                    );
+
+                // Verify the saved assessment question
+                // and option ordering.
+
+                buildScormRuntimeQuestions(
+                    questions,
+                    aa
+                );
+
+                const question = questions.find(
+                    item =>
+                        item.question_id === questionId
+                );
+
+                if (
+                    !question ||
+
+                    !aa.question_order.includes(questionId)
+                ) {
+
+                    throw apiError(
+                        400,
+                        "Question does not belong to assessment"
+                    );
+                }
+
+                // =========================================
+                // STEP 6 — VALIDATE SELECTED ANSWERS
+                // =========================================
+
+                const selected =
+                    validateScormSelectedAnswers(
+                        body.selected_option_ids,
+                        question.options,
+                        question.question_type
+                    );
+
+                if (!selected.length) {
+
+                    throw apiError(
+                        400,
+                        "Select at least one answer"
+                    );
+                }
+
+                // =========================================
+                // STEP 7 — CHECK IF ANSWER IS LOCKED
+                // =========================================
+
+                const locked =
+                    aa.checked_answers ?? {};
+
+                if (has(locked, questionId)) {
+
+                    // Return the previously checked answer.
+                    // Do not allow changes after revealing
+                    // the correct answer.
+
+                    return {
+
+                        message: "Answer already checked",
+
+                        data: locked[questionId]
+                    };
+                }
+
+                // =========================================
+                // STEP 8 — EVALUATE ANSWER
+                // =========================================
+
+                const correct =
+                    evaluateScormRuntimeAnswer(
+                        selected,
+                        question.correct_answer
+                    );
+
+                const answer = {
+
+                    question_id: questionId,
+
+                    selected_option_ids: selected,
+
+                    correct_option_ids:
+                        question.correct_answer,
+
+                    result: correct
+
+                        ? "correct"
+
+                        : "incorrect",
+
+                    marks_obtained: correct
+
+                        ? Number(question.marks)
+
+                        : 0,
+
+                    feedback: correct
+
+                        ? question.correct_feedback
+
+                        : question.incorrect_feedback
+                };
+
+                // =========================================
+                // STEP 9 — SAVE TEMPORARY CHECKED ANSWER
+                // =========================================
+
+                await client.query(
+                    `
+                    UPDATE
+                        public.scorm_assessment_attempts
+
+                    SET checked_answers =
+                        checked_answers || $2::jsonb
+
+                    WHERE assessment_attempt_id = $1
+                    `,
+                    [
+                        assessmentId,
+
+                        json({
+                            [questionId]: answer
+                        })
+                    ]
+                );
+
+                // =========================================
+                // STEP 10 — RETURN IMMEDIATE FEEDBACK
+                // =========================================
+
+                return {
+
+                    message: correct
+
+                        ? "Correct answer"
+
+                        : "Incorrect answer",
+
+                    data: answer
+                };
+            });
+        }
+    );
+async function simplifiedAssessmentResult(
+    client,
+    aa,
+    alreadySubmitted = false
+) {
+
+    // =====================================================
+    // STEP 1 — COUNT CORRECT ANSWERS
+    // =====================================================
+
+    const count = await client.query(
+        `
+        SELECT
+
+            COUNT(*)::int
+                AS total_questions,
+
+            COUNT(*) FILTER (
+
+                WHERE result = 'correct'
+
+            )::int
+                AS correct_answers_count
+
+        FROM public.scorm_responses
+
+        WHERE assessment_attempt_id = $1
+
+        AND response_type = 'assessment'
+        `,
+        [
+            aa.assessment_attempt_id
+        ]
+    );
+
+    // =====================================================
+    // STEP 2 — REMOVE TEMPORARY ANSWERS FROM RESPONSE
+    // =====================================================
+
+    const {
+        checked_answers,
+        ...assessment
+    } = aa;
+
+    const passed = aa.status === "passed";
+
+    // =====================================================
+    // STEP 3 — RETURN FINAL RESULT
+    // =====================================================
+
+    return {
+
+        message: passed
+
+            ? "Training completed successfully"
+
+            : "Assessment submitted. Passing score not achieved.",
+
+        data: {
+
+            assessment,
+
+            passed,
+
+            training_completed: passed,
+
+            completion_status: passed
+
+                ? "completed"
+
+                : "incomplete",
+
+            already_submitted: alreadySubmitted,
+
+            attempts_remaining: null,
+
+            ...count.rows[0]
+        }
+    };
+}
+async function submitScormSimplifiedTraining(
+    actor,
+    attemptId,
+    assessmentId,
+    body
+) {
+
+    // =====================================================
+    // STEP 1 — VALIDATE SESSION ID
+    // =====================================================
+
+    const sessionId = validateUUID(
+        body.session_id,
+        "session_id"
+    );
+
+    // Preserve compatibility with clients that
+    // optionally send an answers array.
+
+    if (
+
+        has(body, "answers") &&
+
+        (
+
+            !Array.isArray(body.answers) ||
+
+            body.answers.length > 10000
+
+        )
+
+    ) {
+
+        throw apiError(
+            400,
+            "answers must be a valid array when supplied"
+        );
+    }
+
+    // =====================================================
+    // STEP 2 — START DATABASE TRANSACTION
+    // =====================================================
+
+    return withTransaction(async client => {
+
+        // =================================================
+        // STEP 3 — LOCK TRAINING ATTEMPT
+        // =================================================
+
+        const context =
+            await lockScormRuntimeAttempt(
+                client,
+                actor,
+                attemptId
+            );
+
+        // =================================================
+        // STEP 4 — LOCK LEARNING SESSION
+        // =================================================
+
+        const session =
+            await lockScormRuntimeSession(
+                client,
+                attemptId,
+                sessionId
+            );
+
+        if (!isScormSimplifiedSession(session)) {
+
+            throw apiError(
+                409,
+                "Simplified learning session required"
+            );
+        }
+
+        // =================================================
+        // STEP 5 — LOCK ASSESSMENT ATTEMPT
+        // =================================================
+
+        const aa =
+            await lockScormSimplifiedAssessment(
+                client,
+                context,
+                assessmentId,
+                sessionId
+            );
+
+        // =================================================
+        // STEP 6 — PREVENT DUPLICATE SUBMISSION
+        // =================================================
+
+        if (
+            ["passed", "failed"].includes(aa.status)
+        ) {
+
+            return simplifiedAssessmentResult(
+                client,
+                aa,
+                true
+            );
+        }
+
+        // =================================================
+        // STEP 7 — VALIDATE ACTIVE RUNTIME
+        // =================================================
+
+        assertScormRuntimeActive(context);
+
+        if (
+
+            session.status !== "active" ||
+
+            aa.status !== "in_progress"
+
+        ) {
+
+            throw apiError(
+                409,
+                "Assessment session is no longer active"
+            );
+        }
+
+        // =================================================
+        // STEP 8 — VALIDATE FINAL ASSESSMENT LESSON
+        // =================================================
+
+        const assessmentLessons =
+            await client.query(
+                `
+                SELECT lesson_id
+
+                FROM public.scorm_lessons
+
+                WHERE course_id = $1
+
+                AND lesson_type = 'assessment'
+                `,
+                [
+                    context.course.course_id
+                ]
+            );
+
+        if (
+
+            assessmentLessons.rows.length !== 1 ||
+
+            assessmentLessons.rows[0].lesson_id !==
+                aa.lesson_id
+
+        ) {
+
+            throw apiError(
+                409,
+                "Final assessment has changed; restart training"
+            );
+        }
+
+        // =================================================
+        // STEP 9 — RETRIEVE ASSESSMENT QUESTIONS
+        // =================================================
+
+        const questions =
+            await getScormRuntimeQuestions(
+                client,
+                aa.lesson_id
+            );
+
+        const ordered =
+            buildScormRuntimeQuestions(
+                questions,
+                aa
+            );
+
+        if (
+
+            ordered.length !== questions.length ||
+
+            !questions.length
+
+        ) {
+
+            throw apiError(
+                409,
+                "Assessment questions have changed"
+            );
+        }
+
+        // =================================================
+        // STEP 10 — VERIFY ALL ANSWERS HAVE BEEN CHECKED
+        // =================================================
+
+        const checked =
+            aa.checked_answers ?? {};
+
+        if (
+
+            Object.keys(checked).length !==
+                questions.length
+
+            ||
+
+            ordered.some(
+
+                question =>
+                    !has(
+                        checked,
+                        question.question_id
+                    )
+
+            )
+
+        ) {
+
+            throw apiError(
+                400,
+                "Check every answer before completing training"
+            );
+        }
+
+        // =================================================
+        // STEP 11 — CALCULATE TOTAL AND OBTAINED MARKS
+        // =================================================
+
+        let total = 0;
+
+        let obtained = 0;
+
+        const evaluation = questions.map(question => {
+
+            // Use only answers previously locked
+            // by the server.
+
+            const selected =
+                validateScormSelectedAnswers(
+
+                    checked[
+                        question.question_id
+                    ].selected_option_ids,
+
+                    question.options,
+
+                    question.question_type
+                );
+
+            if (!selected.length) {
+
+                throw apiError(
+                    409,
+                    "Invalid checked answer"
+                );
+            }
+
+            // Calculate using integer hundredths
+            // to reduce floating-point accumulation errors.
+
+            const marks = Math.round(
+                Number(question.marks) * 100
+            );
+
+            if (
+
+                !Number.isSafeInteger(marks) ||
+
+                marks <= 0
+
+            ) {
+
+                throw apiError(
+                    422,
+                    "Invalid assessment marks"
+                );
+            }
+
+            const correct =
+                evaluateScormRuntimeAnswer(
+                    selected,
+                    question.correct_answer
+                );
+
+            total += marks;
+
+            obtained += correct ? marks : 0;
+
+            return {
+
+                question_id:
+                    question.question_id,
+
+                selected_option_ids:
+                    selected,
+
+                result: correct
+
+                    ? "correct"
+
+                    : "incorrect",
+
+                marks_obtained: correct
+
+                    ? marks / 100
+
+                    : 0
+            };
+        });
+
+        // =================================================
+        // STEP 12 — VALIDATE TOTAL MARKS
+        // =================================================
+
+        if (
+
+            !Number.isSafeInteger(total) ||
+
+            total <= 0 ||
+
+            total !== Math.round(
+                Number(aa.total_marks) * 100
+            )
+
+        ) {
+
+            throw apiError(
+                409,
+                "Assessment marks have changed"
+            );
+        }
+
+        // =================================================
+        // STEP 13 — CALCULATE FINAL PERCENTAGE
+        // =================================================
+
+        const score = Number(
+            (
+                obtained /
+                total *
+                100
+            ).toFixed(2)
+        );
+
+        const passed =
+            score >= Number(
+                aa.passing_percentage
+            );
+
+        // =================================================
+        // STEP 14 — SAVE PERMANENT ASSESSMENT RESPONSES
+        // =================================================
+
+        await client.query(
+            `
+            INSERT INTO public.scorm_responses (
+
+                attempt_id,
+
+                course_id,
+
+                lesson_id,
+
+                assessment_attempt_id,
+
+                question_id,
+
+                response_type,
+
+                learner_response,
+
+                result,
+
+                marks_obtained,
+
+                response_sequence
+
+            )
+
+            SELECT
+
+                $1,
+
+                $2,
+
+                $3,
+
+                $4,
+
+                r.question_id,
+
+                'assessment',
+
+                r.selected_option_ids,
+
+                r.result,
+
+                r.marks_obtained,
+
+                1
+
+            FROM jsonb_to_recordset(
+                $5::jsonb
+            ) AS r(
+
+                question_id UUID,
+
+                selected_option_ids JSONB,
+
+                result TEXT,
+
+                marks_obtained NUMERIC
+
+            )
+            `,
+            [
+                attemptId,
+
+                context.course.course_id,
+
+                aa.lesson_id,
+
+                assessmentId,
+
+                json(evaluation)
+            ]
+        );
+
+        // =================================================
+        // STEP 15 — SAVE FINAL ASSESSMENT RESULT
+        // =================================================
+
+        const updated =
+            await client.query(
+                `
+                UPDATE public.scorm_assessment_attempts
+
+                SET
+
+                    marks_obtained = $2,
+
+                    score_percentage = $3,
+
+                    status = $4,
+
+                    submitted_at = clock_timestamp(),
+
+                    checked_answers = '{}'::jsonb
+
+                WHERE assessment_attempt_id = $1
+
+                RETURNING *
+                `,
+                [
+
+                    assessmentId,
+
+                    obtained / 100,
+
+                    score,
+
+                    passed
+                        ? "passed"
+                        : "failed"
+
+                ]
+            );
+
+        // =================================================
+        // STEP 16 — HANDLE PASSED ASSESSMENT
+        // =================================================
+
+        if (passed) {
+
+            // Complete training attempt.
+
+            await client.query(
+                `
+                UPDATE public.scorm_attempts
+
+                SET
+
+                    completion_status = 'completed',
+
+                    success_status = 'passed',
+
+                    progress_percentage = 100,
+
+                    score_percentage = $2,
+
+                    completed_at = clock_timestamp(),
+
+                    last_accessed_at = clock_timestamp()
+
+                WHERE attempt_id = $1
+                `,
+                [
+                    attemptId,
+                    score
+                ]
+            );
+
+            // Complete training assignment.
+
+            await client.query(
+                `
+                UPDATE public.scorm_assignments
+
+                SET
+
+                    status = 'completed',
+
+                    completed_at = clock_timestamp()
+
+                WHERE assignment_id = $1
+                `,
+                [
+                    context.assignment.assignment_id
+                ]
+            );
+
+            // Close all related active sessions
+            // and unfinished assessment drafts.
+
+            await closeScormAssignmentRuntime(
+                client,
+
+                [
+                    context.assignment.assignment_id
+                ],
+
+                "training_completed"
+            );
+
+        } else {
+
+            // =============================================
+            // STEP 17 — HANDLE FAILED ASSESSMENT
+            // =============================================
+
+            // Save score and failure status,
+            // but keep training incomplete.
+
+            await client.query(
+                `
+                UPDATE public.scorm_attempts
+
+                SET
+
+                    success_status = 'failed',
+
+                    score_percentage = $2,
+
+                    last_accessed_at = clock_timestamp()
+
+                WHERE attempt_id = $1
+                `,
+                [
+                    attemptId,
+                    score
+                ]
+            );
+
+            // Close current learning session.
+
+            await client.query(
+                `
+                UPDATE public.scorm_sessions
+
+                SET
+
+                    status = 'ended',
+
+                    ended_at = clock_timestamp(),
+
+                    exit_reason = 'learner_exit'
+
+                WHERE session_id = $1
+                `,
+                [
+                    sessionId
+                ]
+            );
+        }
+
+        // =================================================
+        // STEP 18 — RETURN FINAL RESULT
+        // =================================================
+
+        return simplifiedAssessmentResult(
+            client,
+            updated.rows[0]
+        );
+
+    });
+}
 export const submitScormAssessment = scormRuntimeHandler(
     "submit SCORM assessment",
 
     async (req, actor) => {
-
         const attemptId = validateUUID(
             req.params.attemptId,
             "attempt ID"
@@ -18030,19 +19775,44 @@ export const submitScormAssessment = scormRuntimeHandler(
 
         const body = validateBody(req.body);
 
-        rejectUnknownFields(
-            body,
-            [
-                "session_id",
-                "assessment_attempt_id",
-                "answers"
-            ]
-        );
+        rejectUnknownFields(body, [
+            "session_id",
+            "assessment_attempt_id",
+            "answers",
+            "complete_training"
+        ]);
 
         const assessmentAttemptId = validateUUID(
             body.assessment_attempt_id,
             "assessment_attempt_id"
         );
+
+        if (
+            has(body, "complete_training") &&
+            typeof body.complete_training !== "boolean"
+        ) {
+            throw apiError(
+                400,
+                "complete_training must be a boolean"
+            );
+        }
+
+        // =============================================
+        // SIMPLIFIED ONLINE TRAINING
+        // =============================================
+
+        if (body.complete_training === true) {
+            return submitScormSimplifiedTraining(
+                actor,
+                attemptId,
+                assessmentAttemptId,
+                body
+            );
+        }
+
+        // =============================================
+        // LEGACY ASSESSMENT SUBMISSION
+        // =============================================
 
         if (
             !Array.isArray(body.answers) ||
@@ -18058,37 +19828,38 @@ export const submitScormAssessment = scormRuntimeHandler(
 
             // STEP 1: Verify attempt and session.
 
-            const context =
-                await lockScormRuntimeAttempt(
-                    client,
-                    actor,
-                    attemptId
-                );
+            const context = await lockScormRuntimeAttempt(
+                client,
+                actor,
+                attemptId
+            );
 
             assertScormRuntimeActive(context);
 
             const { course, attempt } = context;
 
-            await requireScormActiveSession(
+            const session = await requireScormActiveSession(
                 client,
                 attemptId,
                 body.session_id
             );
+
+            if (isScormSimplifiedSession(session)) {
+                throw apiError(
+                    409,
+                    "Use complete_training: true for simplified sessions"
+                );
+            }
 
             // STEP 2: Retrieve assessment attempt.
 
             const result = await client.query(
                 `
                 SELECT *
-
                 FROM public.scorm_assessment_attempts
-
                 WHERE assessment_attempt_id = $1
-
                 AND attempt_id = $2
-
                 AND course_id = $3
-
                 FOR UPDATE
                 `,
                 [
@@ -18107,13 +19878,7 @@ export const submitScormAssessment = scormRuntimeHandler(
 
             const assessment = result.rows[0];
 
-            // Prevent duplicate assessment submission.
-
-            if (
-                ["passed", "failed"].includes(
-                    assessment.status
-                )
-            ) {
+            if (["passed", "failed"].includes(assessment.status)) {
                 return {
                     message: "Assessment already submitted",
                     data: {
@@ -18145,15 +19910,9 @@ export const submitScormAssessment = scormRuntimeHandler(
                 lesson.settings ?? {}
             );
 
-            // STEP 4: Validate assessment time limit.
+            // STEP 4: Validate legacy assessment time limit.
 
-            if (
-                isScormAssessmentTimedOut(
-                    assessment,
-                    lesson
-                )
-            ) {
-
+            if (isScormAssessmentTimedOut(assessment, lesson)) {
                 await cleanupScormInactiveAssessments(
                     client,
                     lesson.lesson_id
@@ -18168,11 +19927,10 @@ export const submitScormAssessment = scormRuntimeHandler(
 
             // STEP 5: Retrieve assessment questions.
 
-            const questions =
-                await getScormRuntimeQuestions(
-                    client,
-                    lesson.lesson_id
-                );
+            const questions = await getScormRuntimeQuestions(
+                client,
+                lesson.lesson_id
+            );
 
             const questionMap = new Map(
                 questions.map(question => [
@@ -18185,11 +19943,8 @@ export const submitScormAssessment = scormRuntimeHandler(
 
             if (
                 !Array.isArray(order) ||
-
                 order.length !== questions.length ||
-
                 new Set(order).size !== order.length ||
-
                 order.some(id => !questionMap.has(id))
             ) {
                 throw apiError(
@@ -18208,24 +19963,19 @@ export const submitScormAssessment = scormRuntimeHandler(
             const submittedAnswers = new Map();
 
             for (const item of body.answers) {
-
                 const answer = validateBody(item);
 
-                rejectUnknownFields(
-                    answer,
-                    [
-                        "question_id",
-                        "selected_option_ids"
-                    ]
-                );
+                rejectUnknownFields(answer, [
+                    "question_id",
+                    "selected_option_ids"
+                ]);
 
                 const questionId = validateUUID(
                     answer.question_id,
                     "question_id"
                 );
 
-                const question =
-                    questionMap.get(questionId);
+                const question = questionMap.get(questionId);
 
                 if (!question) {
                     throw apiError(
@@ -18241,12 +19991,11 @@ export const submitScormAssessment = scormRuntimeHandler(
                     );
                 }
 
-                const selected =
-                    validateScormSelectedAnswers(
-                        answer.selected_option_ids,
-                        question.options,
-                        question.question_type
-                    );
+                const selected = validateScormSelectedAnswers(
+                    answer.selected_option_ids,
+                    question.options,
+                    question.question_type
+                );
 
                 submittedAnswers.set(
                     questionId,
@@ -18257,26 +20006,21 @@ export const submitScormAssessment = scormRuntimeHandler(
             // STEP 7: Evaluate answers.
 
             let totalMarksCents = 0;
-
             let obtainedMarksCents = 0;
-
             let correctCount = 0;
 
             const evaluation = [];
 
             for (const questionId of order) {
-
-                const question =
-                    questionMap.get(questionId);
+                const question = questionMap.get(questionId);
 
                 const selected =
                     submittedAnswers.get(questionId) ?? [];
 
-                const correct =
-                    evaluateScormRuntimeAnswer(
-                        selected,
-                        question.correct_answer
-                    );
+                const correct = evaluateScormRuntimeAnswer(
+                    selected,
+                    question.correct_answer
+                );
 
                 const marksCents = Math.round(
                     Number(question.marks) * 100
@@ -18292,11 +20036,11 @@ export const submitScormAssessment = scormRuntimeHandler(
                     );
                 }
 
-                const awardedCents =
-                    correct ? marksCents : 0;
+                const awardedCents = correct
+                    ? marksCents
+                    : 0;
 
                 totalMarksCents += marksCents;
-
                 obtainedMarksCents += awardedCents;
 
                 if (correct) {
@@ -18305,14 +20049,14 @@ export const submitScormAssessment = scormRuntimeHandler(
 
                 evaluation.push({
                     question_id: questionId,
+
                     selected_option_ids: selected,
 
                     result: correct
                         ? "correct"
                         : "incorrect",
 
-                    marks_obtained:
-                        awardedCents / 100,
+                    marks_obtained: awardedCents / 100,
 
                     feedback: correct
                         ? question.correct_feedback
@@ -18322,11 +20066,8 @@ export const submitScormAssessment = scormRuntimeHandler(
 
             if (
                 !Number.isSafeInteger(totalMarksCents) ||
-
                 totalMarksCents <= 0 ||
-
                 totalMarksCents > 9999999999 ||
-
                 totalMarksCents !== Math.round(
                     Number(assessment.total_marks) * 100
                 )
@@ -18337,7 +20078,7 @@ export const submitScormAssessment = scormRuntimeHandler(
                 );
             }
 
-            // STEP 8: Save individual question responses.
+            // STEP 8: Save individual responses.
 
             await client.query(
                 `
@@ -18353,7 +20094,6 @@ export const submitScormAssessment = scormRuntimeHandler(
                     marks_obtained,
                     response_sequence
                 )
-
                 SELECT
                     $1,
                     $2,
@@ -18382,7 +20122,7 @@ export const submitScormAssessment = scormRuntimeHandler(
                 ]
             );
 
-            // STEP 9: Calculate final assessment score.
+            // STEP 9: Calculate final score.
 
             const scorePercentage = Number(
                 (
@@ -18393,15 +20133,15 @@ export const submitScormAssessment = scormRuntimeHandler(
             );
 
             const passed =
-                scorePercentage >=
-                Number(assessment.passing_percentage);
+                scorePercentage >= Number(
+                    assessment.passing_percentage
+                );
 
             // STEP 10: Save assessment result.
 
             const updated = await client.query(
                 `
                 UPDATE public.scorm_assessment_attempts
-
                 SET
                     total_marks = $2,
                     marks_obtained = $3,
@@ -18420,7 +20160,6 @@ export const submitScormAssessment = scormRuntimeHandler(
                     )::BIGINT
 
                 WHERE assessment_attempt_id = $1
-
                 RETURNING *
                 `,
                 [
@@ -18432,22 +20171,18 @@ export const submitScormAssessment = scormRuntimeHandler(
                 ]
             );
 
-            // STEP 11: Recalculate training progress.
+            // STEP 11: Recalculate legacy training progress.
 
-            const progress =
-                await saveScormCalculatedProgress(
-                    client,
-                    attempt
-                );
+            const progress = await saveScormCalculatedProgress(
+                client,
+                attempt
+            );
 
             const attemptCount = await client.query(
                 `
                 SELECT COUNT(*)::INTEGER AS total
-
                 FROM public.scorm_assessment_attempts
-
                 WHERE attempt_id = $1
-
                 AND lesson_id = $2
                 `,
                 [
@@ -18460,11 +20195,15 @@ export const submitScormAssessment = scormRuntimeHandler(
 
                 ? 0
 
-                : Math.max(
-                    0,
-                    settings.maximum_attempts -
-                    Number(attemptCount.rows[0].total)
-                );
+                : settings.maximum_attempts === null
+
+                    ? null
+
+                    : Math.max(
+                        0,
+                        settings.maximum_attempts -
+                            Number(attemptCount.rows[0].total)
+                    );
 
             // STEP 12: Return assessment result.
 
@@ -18475,19 +20214,16 @@ export const submitScormAssessment = scormRuntimeHandler(
 
                 data: {
                     assessment: updated.rows[0],
+
                     passed,
 
-                    correct_answers_count:
-                        correctCount,
+                    correct_answers_count: correctCount,
 
-                    total_questions:
-                        questions.length,
+                    total_questions: questions.length,
 
-                    attempts_remaining:
-                        attemptsRemaining,
+                    attempts_remaining: attemptsRemaining,
 
-                    progress:
-                        progress.progress,
+                    progress: progress.progress,
 
                     ...(settings.show_feedback
                         ? { responses: evaluation }
@@ -18508,7 +20244,6 @@ export const finishScormAttempt = scormRuntimeHandler(
     "finish SCORM attempt",
 
     async (req, actor) => {
-
         const attemptId = validateUUID(
             req.params.attemptId,
             "attempt ID"
@@ -18516,23 +20251,24 @@ export const finishScormAttempt = scormRuntimeHandler(
 
         const body = validateBody(req.body ?? {});
 
-        rejectUnknownFields(
-            body,
-            ["session_id"]
-        );
+        rejectUnknownFields(body, [
+            "session_id"
+        ]);
 
         return withTransaction(async client => {
 
             // STEP 1: Verify attempt ownership.
 
-            const context =
-                await lockScormRuntimeAttempt(
-                    client,
-                    actor,
-                    attemptId
-                );
+            const context = await lockScormRuntimeAttempt(
+                client,
+                actor,
+                attemptId
+            );
 
-            const { attempt, assignment } = context;
+            const {
+                attempt,
+                assignment
+            } = context;
 
             // Prevent duplicate completion.
 
@@ -18542,7 +20278,6 @@ export const finishScormAttempt = scormRuntimeHandler(
             ) {
                 return {
                     message: "Training is already completed",
-
                     data: {
                         attempt,
                         assignment,
@@ -18553,44 +20288,48 @@ export const finishScormAttempt = scormRuntimeHandler(
 
             assertScormRuntimeActive(context);
 
-            const session =
-                await requireScormActiveSession(
-                    client,
-                    attemptId,
-                    body.session_id
-                );
+            const session = await requireScormActiveSession(
+                client,
+                attemptId,
+                body.session_id
+            );
 
-            // STEP 2: Validate completion requirements.
+            // Simplified mode completes through assessment submission.
 
-            const calculated =
-                await saveScormCalculatedProgress(
-                    client,
-                    attempt
+            if (isScormSimplifiedSession(session)) {
+                throw apiError(
+                    409,
+                    "Use Complete Training via assessment submission in simplified mode"
                 );
+            }
+
+            // STEP 2: Validate legacy completion requirements.
+
+            const calculated = await saveScormCalculatedProgress(
+                client,
+                attempt
+            );
 
             if (!calculated.progress.ready_to_complete) {
                 return {
                     status: 409,
                     success: false,
-
                     message:
                         "Training completion requirements have not been satisfied",
-
                     data: calculated.progress
                 };
             }
 
-            // STEP 3: Record final session time.
+            // STEP 3: Close session.
 
-            const endedSession =
-                await recordScormSessionTime(
-                    client,
-                    session,
-                    {
-                        close: true,
-                        exitReason: "training_completed"
-                    }
-                );
+            const endedSession = await recordScormSessionTime(
+                client,
+                session,
+                {
+                    close: true,
+                    exitReason: "training_completed"
+                }
+            );
 
             const successStatus =
                 calculated.progress.total_required_assessments > 0
@@ -18602,7 +20341,6 @@ export const finishScormAttempt = scormRuntimeHandler(
             const attemptResult = await client.query(
                 `
                 UPDATE public.scorm_attempts
-
                 SET
                     completion_status = 'completed',
                     success_status = $2,
@@ -18610,9 +20348,7 @@ export const finishScormAttempt = scormRuntimeHandler(
                     score_percentage = $3,
                     completed_at = clock_timestamp(),
                     last_accessed_at = clock_timestamp()
-
                 WHERE attempt_id = $1
-
                 RETURNING *
                 `,
                 [
@@ -18627,13 +20363,10 @@ export const finishScormAttempt = scormRuntimeHandler(
             const assignmentResult = await client.query(
                 `
                 UPDATE public.scorm_assignments
-
                 SET
                     status = 'completed',
                     completed_at = clock_timestamp()
-
                 WHERE assignment_id = $1
-
                 RETURNING *
                 `,
                 [assignment.assignment_id]
@@ -18673,7 +20406,6 @@ export const startScormAssessment = scormRuntimeHandler(
     "start SCORM assessment",
 
     async (req, actor) => {
-
         const attemptId = validateUUID(
             req.params.attemptId,
             "attempt ID"
@@ -18681,10 +20413,10 @@ export const startScormAssessment = scormRuntimeHandler(
 
         const body = validateBody(req.body);
 
-        rejectUnknownFields(
-            body,
-            ["session_id", "lesson_id"]
-        );
+        rejectUnknownFields(body, [
+            "session_id",
+            "lesson_id"
+        ]);
 
         const lessonId = validateUUID(
             body.lesson_id,
@@ -18693,26 +20425,29 @@ export const startScormAssessment = scormRuntimeHandler(
 
         return withTransaction(async client => {
 
-            // STEP 1: Verify attempt and session.
+            // =============================================
+            // STEP 1: VERIFY ATTEMPT AND SESSION
+            // =============================================
 
-            const context =
-                await lockScormRuntimeAttempt(
-                    client,
-                    actor,
-                    attemptId
-                );
+            const context = await lockScormRuntimeAttempt(
+                client,
+                actor,
+                attemptId
+            );
 
             assertScormRuntimeActive(context);
 
             const { course } = context;
 
-            await requireScormActiveSession(
+            const session = await requireScormActiveSession(
                 client,
                 attemptId,
                 body.session_id
             );
 
-            // STEP 2: Retrieve assessment lesson.
+            // =============================================
+            // STEP 2: RETRIEVE ASSESSMENT LESSON
+            // =============================================
 
             const lesson = await getScormRuntimeLesson(
                 client,
@@ -18727,27 +20462,51 @@ export const startScormAssessment = scormRuntimeHandler(
                 lesson.settings ?? {}
             );
 
-            // STEP 3: Clean up inactive assessments.
+            const simplified = isScormSimplifiedSession(session);
+
+            if (simplified) {
+
+                const assessments = await client.query(
+                    `
+                    SELECT lesson_id
+                    FROM public.scorm_lessons
+                    WHERE course_id = $1
+                    AND lesson_type = 'assessment'
+                    `,
+                    [course.course_id]
+                );
+
+                if (
+                    assessments.rows.length !== 1 ||
+                    assessments.rows[0].lesson_id !== lessonId
+                ) {
+                    throw apiError(
+                        422,
+                        "Simplified training requires exactly one final assessment"
+                    );
+                }
+            }
+
+            // =============================================
+            // STEP 3: CLEAN UP INACTIVE ASSESSMENTS
+            // =============================================
 
             await cleanupScormInactiveAssessments(
                 client,
                 lessonId
             );
 
-            // STEP 4: Retrieve assessment attempt history.
+            // =============================================
+            // STEP 4: RETRIEVE ASSESSMENT HISTORY
+            // =============================================
 
             const previous = await client.query(
                 `
                 SELECT *
-
                 FROM public.scorm_assessment_attempts
-
                 WHERE attempt_id = $1
-
                 AND lesson_id = $2
-
                 ORDER BY attempt_number DESC
-
                 FOR UPDATE
                 `,
                 [
@@ -18758,7 +20517,10 @@ export const startScormAssessment = scormRuntimeHandler(
 
             const history = previous.rows;
 
+            // Only legacy mode blocks starting after a pass.
+
             if (
+                !simplified &&
                 history.some(row => row.status === "passed")
             ) {
                 throw apiError(
@@ -18767,13 +20529,14 @@ export const startScormAssessment = scormRuntimeHandler(
                 );
             }
 
-            // STEP 5: Retrieve and validate questions.
+            // =============================================
+            // STEP 5: RETRIEVE AND VALIDATE QUESTIONS
+            // =============================================
 
-            const questions =
-                await getScormRuntimeQuestions(
-                    client,
-                    lessonId
-                );
+            const questions = await getScormRuntimeQuestions(
+                client,
+                lessonId
+            );
 
             for (const question of questions) {
                 getScormQuestionData(
@@ -18786,18 +20549,28 @@ export const startScormAssessment = scormRuntimeHandler(
             }
 
             let assessment = history.find(
-                row => row.status === "in_progress"
+                row =>
+                    row.status === "in_progress" &&
+                    (
+                        !simplified ||
+                        row.learning_session_id === session.session_id
+                    )
             );
 
             const reusedAttempt = Boolean(assessment);
 
-            // STEP 6: Create a new assessment attempt.
+            // =============================================
+            // STEP 6: CREATE NEW ASSESSMENT ATTEMPT
+            // =============================================
 
             if (!assessment) {
 
+                // Maximum attempts apply only to legacy mode.
+
                 if (
-                    history.length >=
-                    settings.maximum_attempts
+                    !simplified &&
+                    settings.maximum_attempts !== null &&
+                    history.length >= settings.maximum_attempts
                 ) {
                     throw apiError(
                         409,
@@ -18805,23 +20578,19 @@ export const startScormAssessment = scormRuntimeHandler(
                     );
                 }
 
-                const attemptNumber =
-                    history.length
+                const attemptNumber = history.length
 
-                        ? Number(
-                            history[0].attempt_number
-                        ) + 1
+                    ? Number(history[0].attempt_number) + 1
 
-                        : 1;
+                    : 1;
 
-                const totalMarksCents =
-                    questions.reduce(
-                        (sum, question) =>
-                            sum + Math.round(
-                                Number(question.marks) * 100
-                            ),
-                        0
-                    );
+                const totalMarksCents = questions.reduce(
+                    (sum, question) =>
+                        sum + Math.round(
+                            Number(question.marks) * 100
+                        ),
+                    0
+                );
 
                 if (
                     !Number.isSafeInteger(totalMarksCents) ||
@@ -18834,29 +20603,31 @@ export const startScormAssessment = scormRuntimeHandler(
                     );
                 }
 
-                // STEP 7: Shuffle question order.
+                // =========================================
+                // STEP 7: SHUFFLE QUESTIONS
+                // =========================================
 
                 const questionIds = questions.map(
                     question => question.question_id
                 );
 
-                const questionOrder =
-                    settings.shuffle_questions
+                const questionOrder = settings.shuffle_questions
 
-                        ? shuffleScormRuntimeArray(questionIds)
+                    ? shuffleScormRuntimeArray(questionIds)
 
-                        : questionIds;
+                    : questionIds;
 
-                // STEP 8: Shuffle answer option order.
+                // =========================================
+                // STEP 8: SHUFFLE ANSWER OPTIONS
+                // =========================================
 
                 const answerOrder = {};
 
                 for (const question of questions) {
 
-                    const optionIds =
-                        question.options.map(
-                            option => option.id
-                        );
+                    const optionIds = question.options.map(
+                        option => option.id
+                    );
 
                     const shouldShuffle =
                         question.settings?.shuffle_options ??
@@ -18870,7 +20641,9 @@ export const startScormAssessment = scormRuntimeHandler(
                             : optionIds;
                 }
 
-                // STEP 9: Save assessment attempt.
+                // =========================================
+                // STEP 9: SAVE ASSESSMENT ATTEMPT
+                // =========================================
 
                 const inserted = await client.query(
                     `
@@ -18884,7 +20657,8 @@ export const startScormAssessment = scormRuntimeHandler(
                         status,
                         question_order,
                         answer_order,
-                        started_at
+                        started_at,
+                        learning_session_id
                     )
                     VALUES (
                         $1,
@@ -18896,7 +20670,8 @@ export const startScormAssessment = scormRuntimeHandler(
                         'in_progress',
                         $7::jsonb,
                         $8::jsonb,
-                        clock_timestamp()
+                        clock_timestamp(),
+                        $9
                     )
                     RETURNING *
                     `,
@@ -18908,32 +20683,37 @@ export const startScormAssessment = scormRuntimeHandler(
                         totalMarksCents / 100,
                         settings.passing_percentage,
                         json(questionOrder),
-                        json(answerOrder)
+                        json(answerOrder),
+                        simplified
+                            ? session.session_id
+                            : null
                     ]
                 );
 
                 assessment = inserted.rows[0];
             }
 
-            // STEP 10: Prepare questions without answers.
+            // =============================================
+            // STEP 10: PREPARE LEARNER-SAFE QUESTIONS
+            // =============================================
 
-            const learnerQuestions =
-                buildScormRuntimeQuestions(
-                    questions,
-                    assessment
-                );
+            const learnerQuestions = buildScormRuntimeQuestions(
+                questions,
+                assessment
+            );
 
-            const timeLimitMinutes =
-                getScormAssessmentTimeLimit(lesson);
+            const timeLimitMinutes = getScormAssessmentTimeLimit(
+                lesson
+            );
 
             const deadline = new Date(
-                new Date(
-                    assessment.started_at
-                ).getTime() +
+                new Date(assessment.started_at).getTime() +
                 timeLimitMinutes * 60 * 1000
             );
 
-            // STEP 11: Return assessment details.
+            // =============================================
+            // STEP 11: RETURN ASSESSMENT DATA
+            // =============================================
 
             return {
                 status: reusedAttempt ? 200 : 201,
@@ -18950,14 +20730,14 @@ export const startScormAssessment = scormRuntimeHandler(
 
                     lesson_id: lessonId,
 
-                    assessment_title:
-                        lesson.title,
+                    assessment_title: lesson.title,
 
                     attempt_number:
                         assessment.attempt_number,
 
-                    maximum_attempts:
-                        settings.maximum_attempts,
+                    maximum_attempts: simplified
+                        ? null
+                        : settings.maximum_attempts,
 
                     passing_percentage:
                         Number(assessment.passing_percentage),
@@ -18971,14 +20751,17 @@ export const startScormAssessment = scormRuntimeHandler(
                     started_at:
                         assessment.started_at,
 
-                    time_limit_minutes:
-                        timeLimitMinutes,
+                    time_limit_minutes: simplified
+                        ? null
+                        : timeLimitMinutes,
 
-                    deadline_at:
-                        deadline.toISOString(),
+                    deadline_at: simplified
+                        ? null
+                        : deadline.toISOString(),
 
-                    remaining_seconds:
-                        Math.max(
+                    remaining_seconds: simplified
+                        ? null
+                        : Math.max(
                             0,
                             Math.floor(
                                 (
@@ -18988,14 +20771,21 @@ export const startScormAssessment = scormRuntimeHandler(
                             )
                         ),
 
-                    show_feedback:
-                        settings.show_feedback,
+                    show_feedback: simplified
+                        ? true
+                        : settings.show_feedback,
 
-                    reused_attempt:
-                        reusedAttempt,
+                    reused_attempt: reusedAttempt,
 
-                    questions:
-                        learnerQuestions
+                    ...(simplified
+                        ? {
+                            submitted_answers: Object.values(
+                                assessment.checked_answers ?? {}
+                            )
+                        }
+                        : {}),
+
+                    questions: learnerQuestions
                 }
             };
         });
@@ -19012,7 +20802,6 @@ export const submitScormKnowledgeCheck = scormRuntimeHandler(
     "submit SCORM knowledge check",
 
     async (req, actor) => {
-
         const attemptId = validateUUID(
             req.params.attemptId,
             "attempt ID"
@@ -19025,36 +20814,39 @@ export const submitScormKnowledgeCheck = scormRuntimeHandler(
 
         const body = validateBody(req.body);
 
-        rejectUnknownFields(
-            body,
-            [
-                "session_id",
-                "selected_option_ids"
-            ]
-        );
+        rejectUnknownFields(body, [
+            "session_id",
+            "selected_option_ids"
+        ]);
 
         return withTransaction(async client => {
 
-            // STEP 1: Verify learner attempt and session.
+            // =============================================
+            // STEP 1: VERIFY ATTEMPT AND SESSION
+            // =============================================
 
-            const context =
-                await lockScormRuntimeAttempt(
-                    client,
-                    actor,
-                    attemptId
-                );
+            const context = await lockScormRuntimeAttempt(
+                client,
+                actor,
+                attemptId
+            );
 
             assertScormRuntimeActive(context);
 
-            const { course, attempt } = context;
+            const {
+                course,
+                attempt
+            } = context;
 
-            await requireScormActiveSession(
+            const session = await requireScormActiveSession(
                 client,
                 attemptId,
                 body.session_id
             );
 
-            // STEP 2: Retrieve knowledge check block.
+            // =============================================
+            // STEP 2: RETRIEVE KNOWLEDGE CHECK BLOCK
+            // =============================================
 
             const block = await getScormRuntimeBlock(
                 client,
@@ -19072,39 +20864,41 @@ export const submitScormKnowledgeCheck = scormRuntimeHandler(
                 );
             }
 
-            // STEP 3: Validate knowledge check content.
+            // =============================================
+            // STEP 3: VALIDATE KNOWLEDGE CHECK CONTENT
+            // =============================================
 
-            const knowledgeCheck =
-                getScormQuestionData({
-                    question_type:
-                        block.block_variant,
+            const knowledgeCheck = getScormQuestionData({
+                question_type:
+                    block.block_variant,
 
-                    question_text:
-                        block.content.question,
+                question_text:
+                    block.content.question,
 
-                    options:
-                        block.content.options,
+                options:
+                    block.content.options,
 
-                    correct_answer:
-                        block.content.correct_answer,
+                correct_answer:
+                    block.content.correct_answer,
 
-                    correct_feedback:
-                        block.content.correct_feedback ?? null,
+                correct_feedback:
+                    block.content.correct_feedback ?? null,
 
-                    incorrect_feedback:
-                        block.content.incorrect_feedback ?? null,
+                incorrect_feedback:
+                    block.content.incorrect_feedback ?? null,
 
-                    marks: 1
-                });
+                marks: 1
+            });
 
-            // STEP 4: Validate selected answers.
+            // =============================================
+            // STEP 4: VALIDATE SELECTED ANSWERS
+            // =============================================
 
-            const selected =
-                validateScormSelectedAnswers(
-                    body.selected_option_ids,
-                    knowledgeCheck.options,
-                    knowledgeCheck.question_type
-                );
+            const selected = validateScormSelectedAnswers(
+                body.selected_option_ids,
+                knowledgeCheck.options,
+                knowledgeCheck.question_type
+            );
 
             if (!selected.length) {
                 throw apiError(
@@ -19113,13 +20907,46 @@ export const submitScormKnowledgeCheck = scormRuntimeHandler(
                 );
             }
 
-            // STEP 5: Evaluate learner response.
+            // =============================================
+            // STEP 5: EVALUATE RESPONSE
+            // =============================================
 
-            const correct =
-                evaluateScormRuntimeAnswer(
-                    selected,
-                    knowledgeCheck.correct_answer
-                );
+            const correct = evaluateScormRuntimeAnswer(
+                selected,
+                knowledgeCheck.correct_answer
+            );
+
+            // =============================================
+            // SIMPLIFIED MODE
+            // Return feedback without persisting progress.
+            // =============================================
+
+            if (isScormSimplifiedSession(session)) {
+
+                return {
+                    message: correct
+                        ? "Correct answer"
+                        : "Incorrect answer",
+
+                    data: {
+                        block_id: blockId,
+
+                        correct,
+
+                        correct_option_ids:
+                            knowledgeCheck.correct_answer,
+
+                        feedback: correct
+                            ? knowledgeCheck.correct_feedback
+                            : knowledgeCheck.incorrect_feedback
+                    }
+                };
+            }
+
+            // =============================================
+            // LEGACY MODE
+            // Preserve existing response persistence.
+            // =============================================
 
             // STEP 6: Determine response sequence.
 
@@ -19134,9 +20961,7 @@ export const submitScormKnowledgeCheck = scormRuntimeHandler(
                 FROM public.scorm_responses
 
                 WHERE attempt_id = $1
-
                 AND block_id = $2
-
                 AND response_type = 'knowledge_check'
                 `,
                 [
@@ -19159,7 +20984,7 @@ export const submitScormKnowledgeCheck = scormRuntimeHandler(
                 );
             }
 
-            // STEP 7: Save knowledge check response.
+            // STEP 7: Save legacy knowledge check response.
 
             const inserted = await client.query(
                 `
@@ -19203,15 +21028,14 @@ export const submitScormKnowledgeCheck = scormRuntimeHandler(
                 ]
             );
 
-            // STEP 8: Recalculate training progress.
+            // STEP 8: Recalculate legacy training progress.
 
-            const calculated =
-                await saveScormCalculatedProgress(
-                    client,
-                    attempt
-                );
+            const calculated = await saveScormCalculatedProgress(
+                client,
+                attempt
+            );
 
-            // STEP 9: Return evaluation result.
+            // STEP 9: Return knowledge check result.
 
             return {
                 message: correct
@@ -19220,15 +21044,16 @@ export const submitScormKnowledgeCheck = scormRuntimeHandler(
 
                 data: {
                     ...inserted.rows[0],
+
                     block_id: blockId,
+
                     correct,
 
                     feedback: correct
                         ? knowledgeCheck.correct_feedback
                         : knowledgeCheck.incorrect_feedback,
 
-                    progress:
-                        calculated.progress
+                    progress: calculated.progress
                 }
             };
         });
@@ -19361,7 +21186,6 @@ export const endScormSession = scormRuntimeHandler(
     "end SCORM session",
 
     async (req, actor) => {
-
         const sessionId = validateUUID(
             req.params.sessionId,
             "session ID"
@@ -19369,10 +21193,9 @@ export const endScormSession = scormRuntimeHandler(
 
         const body = validateBody(req.body ?? {});
 
-        rejectUnknownFields(
-            body,
-            ["exit_reason"]
-        );
+        rejectUnknownFields(body, [
+            "exit_reason"
+        ]);
 
         const exitReason = validateText(
             body.exit_reason ?? "learner_exit",
@@ -19396,16 +21219,18 @@ export const endScormSession = scormRuntimeHandler(
 
         return withTransaction(async client => {
 
-            // STEP 1: Verify session ownership.
-            // Permit closing expired or cancelled sessions.
+            // =============================================
+            // STEP 1: VERIFY SESSION OWNERSHIP
+            // =============================================
 
-            const context =
-                await lockScormSessionContext(
-                    client,
-                    actor,
-                    sessionId,
-                    true
-                );
+            // Allow closing expired or cancelled sessions.
+
+            const context = await lockScormSessionContext(
+                client,
+                actor,
+                sessionId,
+                true
+            );
 
             const {
                 session,
@@ -19414,9 +21239,12 @@ export const endScormSession = scormRuntimeHandler(
                 assignment
             } = context;
 
-            // STEP 2: Prevent duplicate session closure.
+            // =============================================
+            // STEP 2: PREVENT DUPLICATE SESSION CLOSURE
+            // =============================================
 
             if (session.status !== "active") {
+
                 return {
                     message: "Learning session is already closed",
 
@@ -19427,14 +21255,14 @@ export const endScormSession = scormRuntimeHandler(
                 };
             }
 
-            // STEP 3: Check current company membership.
+            // =============================================
+            // STEP 3: VERIFY CURRENT COMPANY MEMBERSHIP
+            // =============================================
 
             const userResult = await client.query(
                 `
                 SELECT company_id
-
                 FROM public.users
-
                 WHERE user_id = $1
                 `,
                 [actor.userId]
@@ -19443,9 +21271,12 @@ export const endScormSession = scormRuntimeHandler(
             const currentCompanyId =
                 userResult.rows[0]?.company_id ?? null;
 
-            // STEP 4: Determine whether time can be credited.
+            // =============================================
+            // STEP 4: DETERMINE LEGACY TIME CREDIT
+            // =============================================
 
             const allowCredit =
+
                 assignment.status === "active" &&
 
                 attempt.completion_status !== "completed" &&
@@ -19464,33 +21295,57 @@ export const endScormSession = scormRuntimeHandler(
                     course.company_id === currentCompanyId
                 );
 
-            // STEP 5: Close session.
+            // =============================================
+            // STEP 5: CLOSE SESSION
+            // =============================================
 
-            const updated =
-                await recordScormSessionTime(
-                    client,
-                    session,
-                    {
-                        close: true,
-                        exitReason,
-                        allowCredit
-                    }
+            const updated = await recordScormSessionTime(
+                client,
+                session,
+                {
+                    close: true,
+                    exitReason,
+                    allowCredit
+                }
+            );
+
+            // =============================================
+            // STEP 6: CANCEL UNFINISHED ASSESSMENT DRAFTS
+            // =============================================
+
+            if (isScormSimplifiedSession(session)) {
+
+                await client.query(
+                    `
+                    UPDATE public.scorm_assessment_attempts
+                    SET
+                        status = 'cancelled',
+                        submitted_at = clock_timestamp(),
+                        checked_answers = '{}'::jsonb
+
+                    WHERE learning_session_id = $1
+                    AND status = 'in_progress'
+                    `,
+                    [sessionId]
                 );
+            }
 
-            // STEP 6: Retrieve updated training attempt.
+            // =============================================
+            // STEP 7: RETRIEVE UPDATED TRAINING ATTEMPT
+            // =============================================
 
             const attemptResult = await client.query(
                 `
                 SELECT *
-
                 FROM public.scorm_attempts
-
                 WHERE attempt_id = $1
                 `,
                 [attempt.attempt_id]
             );
 
-            // STEP 7: Return closed session details.
+            // =============================================
+            // STEP 8: RETURN SESSION DETAILS
+            // =============================================
 
             return {
                 message: "Learning session ended successfully",
