@@ -150,7 +150,16 @@ router.get(
     requireScormAuthor,
     getScormCourses
 );
+// =====================================================
+// AVAILABLE TRAINING
+// Roles: 1, 2, 3, 4
+// =====================================================
 
+router.get(
+    "/courses/available",
+    requireScormLearner,
+    getAvailableScormCourses
+);
 //  GET SCORM COURSE BY ID
 
 router.get(
@@ -183,16 +192,7 @@ router.delete(
     deleteScormCourse
 );
 
-// =====================================================
-// AVAILABLE TRAINING
-// Roles: 1, 2, 3, 4
-// =====================================================
 
-router.get(
-    "/courses/available",
-    requireScormLearner,
-    getAvailableScormCourses
-);
 
 // =====================================================
 // SELF-ENROLLMENT
