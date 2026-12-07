@@ -11339,20 +11339,19 @@ export const deleteScormCourse = async (req, res) => {
 };
 
 
-// =====================================================
-// SELF-ENROLLMENT
+/// =====================================================
+// SELF-ENROLLMENT AND TRAINING RETAKES
 // POST /courses/:courseId/enroll
 //
 // Allowed roles: 1, 2, 3, 4
 //
-// Global training:
-// Available to all authenticated learner roles.
-//
-// Company training:
-// Available only to users of that company.
-//
-// Reuse existing active assignment.
-// Prevent duplicate active assignments.
+// Supports:
+// 1. First-time enrollment
+// 2. Resume existing active assignment
+// 3. Retake completed training
+// 4. Preserve previous training and assessment history
+// 5. Prevent duplicate active assignments
+// 6. Enforce company-level access
 // =====================================================
 
 export const enrollScormCourse = scormRuntimeHandler(
@@ -11371,7 +11370,21 @@ export const enrollScormCourse = scormRuntimeHandler(
 
         const body = validateBody(req.body ?? {});
 
-        rejectUnknownFields(body, []);
+        rejectUnknownFields(body, ["retake"]);
+
+        // Validate optional retake flag.
+
+        if (
+            has(body, "retake") &&
+            typeof body.retake !== "boolean"
+        ) {
+            throw apiError(
+                400,
+                "retake must be a boolean"
+            );
+        }
+
+        const retake = body.retake === true;
 
         return withTransaction(async client => {
 
@@ -11415,6 +11428,9 @@ export const enrollScormCourse = scormRuntimeHandler(
 
             // =========================================
             // STEP 3: CHECK EXISTING ASSIGNMENT
+            //
+            // Active assignments receive priority.
+            // Otherwise, retrieve latest assignment.
             // =========================================
 
             const existingResult = await client.query(
@@ -11467,13 +11483,17 @@ export const enrollScormCourse = scormRuntimeHandler(
 
             if (
                 !user ||
-                ![1, 2, 3, 4].includes(Number(user.role_id))
+                ![1, 2, 3, 4].includes(
+                    Number(user.role_id)
+                )
             ) {
                 throw apiError(
                     403,
                     "Access denied"
                 );
             }
+
+            // Recheck current company eligibility.
 
             if (
                 course.company_id &&
@@ -11489,14 +11509,26 @@ export const enrollScormCourse = scormRuntimeHandler(
             // STEP 5: HANDLE EXISTING ASSIGNMENT
             // =========================================
 
+            let isRetake = false;
+
+            let previousAssignmentId = null;
+
             if (existing) {
+
+                // =====================================
+                // CASE 1: ACTIVE ASSIGNMENT
+                //
+                // Always reuse active assignment,
+                // even when retake is true.
+                // =====================================
 
                 if (existing.status === "active") {
 
                     if (
                         existing.due_date &&
-                        new Date(existing.due_date).getTime()
-                            <= Date.now()
+                        new Date(
+                            existing.due_date
+                        ).getTime() <= Date.now()
                     ) {
                         throw apiError(
                             409,
@@ -11516,25 +11548,60 @@ export const enrollScormCourse = scormRuntimeHandler(
 
                     return {
                         status: 200,
-                        message: "Existing assignment retrieved",
+
+                        message:
+                            "Existing assignment retrieved",
 
                         data: {
                             assignment: existing,
-                            reused_assignment: true
+
+                            reused_assignment: true,
+
+                            is_retake: false,
+
+                            previous_assignment_id: null
                         }
                     };
                 }
 
-                if (existing.status === "completed") {
-                    throw apiError(
-                        409,
-                        "Training has already been completed"
-                    );
+                // =====================================
+                // CASE 2: COMPLETED ASSIGNMENT
+                //
+                // Create new assignment only when
+                // user explicitly requests a retake.
+                // =====================================
+
+                else if (
+                    existing.status === "completed"
+                ) {
+
+                    if (!retake) {
+                        throw apiError(
+                            409,
+                            "Training has already been completed. Use retake: true to start again."
+                        );
+                    }
+
+                    isRetake = true;
+
+                    previousAssignmentId =
+                        existing.assignment_id;
+
+                    // Continue to create a new assignment.
+                    //
+                    // Previous assignment, training attempt,
+                    // assessment attempts and responses
+                    // remain unchanged.
                 }
 
-                if (
-                    ["cancelled", "expired"]
-                        .includes(existing.status)
+                // =====================================
+                // CASE 3: CANCELLED OR EXPIRED
+                // =====================================
+
+                else if (
+                    ["cancelled", "expired"].includes(
+                        existing.status
+                    )
                 ) {
                     throw apiError(
                         409,
@@ -11542,14 +11609,23 @@ export const enrollScormCourse = scormRuntimeHandler(
                     );
                 }
 
-                throw apiError(
-                    409,
-                    "Existing assignment cannot be reused"
-                );
+                // =====================================
+                // CASE 4: UNSUPPORTED STATUS
+                // =====================================
+
+                else {
+                    throw apiError(
+                        409,
+                        "Existing assignment cannot be reused"
+                    );
+                }
             }
 
             // =========================================
             // STEP 6: VALIDATE COURSE CONTENT
+            //
+            // Applies to first-time enrollment
+            // as well as training retakes.
             // =========================================
 
             const content = await loadScormCourseContent(
@@ -11569,6 +11645,12 @@ export const enrollScormCourse = scormRuntimeHandler(
 
             // =========================================
             // STEP 7: CREATE INDIVIDUAL ASSIGNMENT
+            //
+            // Each retake generates a new assignment.
+            //
+            // The partial unique index prevents
+            // multiple active assignments for the
+            // same user and course.
             // =========================================
 
             const inserted = await client.query(
@@ -11603,7 +11685,9 @@ export const enrollScormCourse = scormRuntimeHandler(
                     course_id,
                     user_id
                 )
+
                 WHERE status = 'active'
+
                 DO NOTHING
 
                 RETURNING *
@@ -11634,11 +11718,20 @@ export const enrollScormCourse = scormRuntimeHandler(
 
             return {
                 status: 201,
-                message: "Training enrollment successful",
+
+                message: isRetake
+                    ? "Training retake enrollment successful"
+                    : "Training enrollment successful",
 
                 data: {
                     assignment: inserted.rows[0],
-                    reused_assignment: false
+
+                    reused_assignment: false,
+
+                    is_retake: isRetake,
+
+                    previous_assignment_id:
+                        previousAssignmentId
                 }
             };
         });
