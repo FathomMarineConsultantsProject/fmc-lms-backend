@@ -172,37 +172,54 @@ function addCourseScope(actor, params, alias = "c") {
 }
 
 function resolveCompany(actor, body) {
-    // Superadmin can create global or company training.
 
     if (actor.roleId === SUPERADMIN) {
-        return body.company_id == null
-            ? null
-            : validateUUID(
-                body.company_id,
-                "company_id"
-            );
+        return null;
     }
 
-    // Company admin can only create training
-    // for their own company.
+    if (actor.roleId === ADMIN) {
 
-    if (has(body, "company_id")) {
-        const requestedCompany = validateUUID(
-            body.company_id,
-            "company_id"
-        );
+        if (!actor.companyId) {
+            throw apiError(
+                403,
+                "User has no assigned company"
+            );
+        }
 
-        if (requestedCompany !== actor.companyId) {
+        if (
+            has(body, "company_id") &&
+            body.company_id !== actor.companyId
+        ) {
             throw apiError(
                 403,
                 "Cannot create training for another company"
             );
         }
+
+        return actor.companyId;
     }
 
-    return actor.companyId;
+    throw apiError(403, "Access denied");
 }
 
+function addScormCourseReadScope(
+    actor,
+    params,
+    alias = "c"
+) {
+    if (actor.roleId === SUPERADMIN) {
+        return "TRUE";
+    }
+
+    params.push(actor.companyId);
+
+    return `
+        (
+            ${alias}.company_id IS NULL
+            OR ${alias}.company_id = $${params.length}::uuid
+        )
+    `;
+}
 // =====================================================
 // DATABASE TRANSACTION
 // =====================================================
@@ -10171,6 +10188,17 @@ function getScormAnalyticsGroupConfig(groupBy) {
 
 
 
+
+
+
+
+
+
+// =====================================================
+// 1. CREATE SCORM COURSE
+// POST /courses
+// =====================================================
+
 export const createScormCourse = async (req, res) => {
     try {
         const actor = getActor(req);
@@ -10243,7 +10271,10 @@ export const createScormCourse = async (req, res) => {
     }
 };
 
-
+// =====================================================
+// 2. GET ALL SCORM COURSES
+// GET /courses
+// =====================================================
 
 export const getScormCourses = async (req, res) => {
     try {
@@ -10431,6 +10462,83 @@ export const getScormCourses = async (req, res) => {
 };
 
 
+export const getAvailableScormCourses = async (req, res) => {
+    try {
+        const actor = await getScormAssignmentActor(
+            req,
+            false
+        );
+
+        const params = [];
+
+        const scope = addScormCourseReadScope(
+            actor,
+            params
+        );
+
+        params.push(actor.companyId);
+        const companyParam = `$${params.length}`;
+
+        const result = await db.query(
+            `
+            SELECT
+                c.course_id,
+                c.company_id,
+                c.title,
+                c.description,
+                c.category,
+                c.learning_objectives,
+                c.target_audience,
+                c.language,
+                c.estimated_duration_minutes,
+                c.cover_asset_id,
+                c.created_at,
+                c.updated_at,
+
+                CASE
+                    WHEN c.company_id IS NULL
+                    THEN 'global'
+                    ELSE 'company'
+                END AS course_scope,
+
+                (
+                    c.company_id IS NULL
+                    OR c.company_id IS NOT DISTINCT FROM
+                        ${companyParam}::uuid
+                ) AS can_start
+
+            FROM public.scorm_courses c
+
+            WHERE c.is_deleted = FALSE
+            AND ${scope}
+
+            ORDER BY c.updated_at DESC,
+                     c.course_id
+            `,
+            params
+        );
+
+        res.set("Cache-Control", "no-store");
+
+        return res.status(200).json({
+            success: true,
+            message: "Available training retrieved successfully",
+            count: result.rows.length,
+            data: result.rows
+        });
+
+    } catch (error) {
+        return handleError(
+            res,
+            error,
+            "retrieve available SCORM training"
+        );
+    }
+};
+// =====================================================
+// 3. GET SCORM COURSE BY ID
+// GET /courses/:courseId
+// =====================================================
 
 export const getScormCourseById = async (req, res) => {
     try {
@@ -10502,7 +10610,10 @@ export const getScormCourseById = async (req, res) => {
     }
 };
 
-
+// =====================================================
+// 4. UPDATE SCORM COURSE
+// PATCH /courses/:courseId
+// =====================================================
 
 export const updateScormCourse = async (req, res) => {
     try {
@@ -10636,7 +10747,10 @@ export const updateScormCourse = async (req, res) => {
     }
 };
 
-
+// =====================================================
+// 5. DUPLICATE SCORM COURSE
+// POST /courses/:courseId/duplicate
+// =====================================================
 
 export const duplicateScormCourse = async (req, res) => {
     try {
@@ -11129,7 +11243,10 @@ export const duplicateScormCourse = async (req, res) => {
     }
 };
 
-
+// =====================================================
+// 6. DELETE SCORM COURSE
+// DELETE /courses/:courseId
+// =====================================================
 
 export const deleteScormCourse = async (req, res) => {
     try {
@@ -11222,7 +11339,316 @@ export const deleteScormCourse = async (req, res) => {
 };
 
 
+// =====================================================
+// SELF-ENROLLMENT
+// POST /courses/:courseId/enroll
+//
+// Allowed roles: 1, 2, 3, 4
+//
+// Global training:
+// Available to all authenticated learner roles.
+//
+// Company training:
+// Available only to users of that company.
+//
+// Reuse existing active assignment.
+// Prevent duplicate active assignments.
+// =====================================================
 
+export const enrollScormCourse = scormRuntimeHandler(
+    "enroll in SCORM training",
+
+    async (req, actor) => {
+
+        // =============================================
+        // STEP 1: VALIDATE REQUEST
+        // =============================================
+
+        const courseId = validateUUID(
+            req.params.courseId,
+            "course ID"
+        );
+
+        const body = validateBody(req.body ?? {});
+
+        rejectUnknownFields(body, []);
+
+        return withTransaction(async client => {
+
+            // =========================================
+            // STEP 2: RETRIEVE AND LOCK COURSE
+            // =========================================
+
+            const courseResult = await client.query(
+                `
+                SELECT *
+                FROM public.scorm_courses
+
+                WHERE course_id = $1
+                AND is_deleted = FALSE
+
+                FOR UPDATE
+                `,
+                [courseId]
+            );
+
+            if (!courseResult.rows.length) {
+                throw apiError(
+                    404,
+                    "SCORM training not found"
+                );
+            }
+
+            const course = courseResult.rows[0];
+
+            // Initial company eligibility check.
+
+            if (
+                course.company_id &&
+                course.company_id !== actor.companyId
+            ) {
+                throw apiError(
+                    404,
+                    "SCORM training not found or unavailable"
+                );
+            }
+
+            // =========================================
+            // STEP 3: CHECK EXISTING ASSIGNMENT
+            // =========================================
+
+            const existingResult = await client.query(
+                `
+                SELECT *
+                FROM public.scorm_assignments
+
+                WHERE course_id = $1
+                AND user_id = $2
+
+                ORDER BY
+                    (status = 'active') DESC,
+                    assigned_at DESC,
+                    assignment_id DESC
+
+                LIMIT 1
+
+                FOR UPDATE
+                `,
+                [
+                    courseId,
+                    actor.userId
+                ]
+            );
+
+            const existing = existingResult.rows[0];
+
+            // =========================================
+            // STEP 4: RECHECK CURRENT USER MEMBERSHIP
+            // =========================================
+
+            const userResult = await client.query(
+                `
+                SELECT
+                    user_id,
+                    role_id,
+                    company_id,
+                    ship_id
+
+                FROM public.users
+
+                WHERE user_id = $1
+
+                FOR SHARE
+                `,
+                [actor.userId]
+            );
+
+            const user = userResult.rows[0];
+
+            if (
+                !user ||
+                ![1, 2, 3, 4].includes(Number(user.role_id))
+            ) {
+                throw apiError(
+                    403,
+                    "Access denied"
+                );
+            }
+
+            if (
+                course.company_id &&
+                course.company_id !== user.company_id
+            ) {
+                throw apiError(
+                    404,
+                    "SCORM training not found or unavailable"
+                );
+            }
+
+            // =========================================
+            // STEP 5: HANDLE EXISTING ASSIGNMENT
+            // =========================================
+
+            if (existing) {
+
+                if (existing.status === "active") {
+
+                    if (
+                        existing.due_date &&
+                        new Date(existing.due_date).getTime()
+                            <= Date.now()
+                    ) {
+                        throw apiError(
+                            409,
+                            "Training assignment has expired"
+                        );
+                    }
+
+                    if (
+                        existing.company_id !==
+                        user.company_id
+                    ) {
+                        throw apiError(
+                            409,
+                            "Existing assignment requires company membership review"
+                        );
+                    }
+
+                    return {
+                        status: 200,
+                        message: "Existing assignment retrieved",
+
+                        data: {
+                            assignment: existing,
+                            reused_assignment: true
+                        }
+                    };
+                }
+
+                if (existing.status === "completed") {
+                    throw apiError(
+                        409,
+                        "Training has already been completed"
+                    );
+                }
+
+                if (
+                    ["cancelled", "expired"]
+                        .includes(existing.status)
+                ) {
+                    throw apiError(
+                        409,
+                        `Previous assignment is ${existing.status}`
+                    );
+                }
+
+                throw apiError(
+                    409,
+                    "Existing assignment cannot be reused"
+                );
+            }
+
+            // =========================================
+            // STEP 6: VALIDATE COURSE CONTENT
+            // =========================================
+
+            const content = await loadScormCourseContent(
+                client,
+                courseId
+            );
+
+            const report =
+                buildScormValidationReport(content);
+
+            if (!report.valid) {
+                throw apiError(
+                    422,
+                    "Training is not ready for learning"
+                );
+            }
+
+            // =========================================
+            // STEP 7: CREATE INDIVIDUAL ASSIGNMENT
+            // =========================================
+
+            const inserted = await client.query(
+                `
+                INSERT INTO public.scorm_assignments (
+                    course_id,
+                    user_id,
+                    company_id,
+                    ship_id,
+                    assignment_type,
+                    batch_id,
+                    assigned_by,
+                    status,
+                    assigned_at,
+                    due_date
+                )
+
+                VALUES (
+                    $1,
+                    $2,
+                    $3,
+                    $4,
+                    'individual',
+                    $5,
+                    $2,
+                    'active',
+                    NOW(),
+                    NULL
+                )
+
+                ON CONFLICT (
+                    course_id,
+                    user_id
+                )
+                WHERE status = 'active'
+                DO NOTHING
+
+                RETURNING *
+                `,
+                [
+                    courseId,
+                    actor.userId,
+                    user.company_id ?? null,
+                    user.ship_id ?? null,
+                    randomUUID()
+                ]
+            );
+
+            // =========================================
+            // STEP 8: HANDLE CONCURRENT ENROLLMENT
+            // =========================================
+
+            if (!inserted.rows.length) {
+                throw apiError(
+                    409,
+                    "An active assignment already exists. Retry enrollment."
+                );
+            }
+
+            // =========================================
+            // STEP 9: RETURN CREATED ASSIGNMENT
+            // =========================================
+
+            return {
+                status: 201,
+                message: "Training enrollment successful",
+
+                data: {
+                    assignment: inserted.rows[0],
+                    reused_assignment: false
+                }
+            };
+        });
+    }
+);
+
+// =====================================================
+// 7. CREATE SCORM LESSON
+// POST /courses/:courseId/lessons
+// =====================================================
 
 export const createScormLesson = async (req, res) => {
     try {
@@ -11330,7 +11756,10 @@ export const createScormLesson = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 8. UPDATE SCORM LESSON
+// PATCH /lessons/:lessonId
+// =====================================================
 
 export const updateScormLesson = async (req, res) => {
     try {
@@ -11503,7 +11932,10 @@ export const updateScormLesson = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 9. DELETE SCORM LESSON
+// DELETE /lessons/:lessonId
+// =====================================================
 
 export const deleteScormLesson = async (req, res) => {
     try {
@@ -11689,7 +12121,10 @@ export const deleteScormLesson = async (req, res) => {
     }
 };
 
-
+// =====================================================
+// 10. DUPLICATE SCORM LESSON
+// POST /lessons/:lessonId/duplicate
+// =====================================================
 
 export const duplicateScormLesson = async (req, res) => {
     try {
@@ -12099,7 +12534,10 @@ export const duplicateScormLesson = async (req, res) => {
     }
 };
 
-
+// =====================================================
+// 11. REORDER SCORM LESSONS
+// PATCH /courses/:courseId/lessons/reorder
+// =====================================================
 
 export const reorderScormLessons = async (req, res) => {
     try {
@@ -12282,7 +12720,10 @@ export const reorderScormLessons = async (req, res) => {
     }
 };
 
-
+// =====================================================
+// 12. CREATE SCORM BLOCK
+// POST /lessons/:lessonId/blocks
+// =====================================================
 
 export const createScormBlock = async (req, res) => {
     try {
@@ -12395,7 +12836,10 @@ export const createScormBlock = async (req, res) => {
     }
 };
 
-
+// =====================================================
+// 13. UPDATE SCORM BLOCK
+// PATCH /blocks/:blockId
+// =====================================================
 
 export const updateScormBlock = async (req, res) => {
     try {
@@ -12656,7 +13100,10 @@ export const updateScormBlock = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 14. DELETE SCORM BLOCK
+// DELETE /blocks/:blockId
+// =====================================================
 
 export const deleteScormBlock = async (req, res) => {
     try {
@@ -12830,7 +13277,10 @@ export const deleteScormBlock = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 15. DUPLICATE SCORM BLOCK
+// POST /blocks/:blockId/duplicate
+// =====================================================
 
 export const duplicateScormBlock = async (req, res) => {
     try {
@@ -13023,7 +13473,10 @@ export const duplicateScormBlock = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 16. REORDER SCORM BLOCKS
+// PATCH /lessons/:lessonId/blocks/reorder
+// =====================================================
 
 export const reorderScormBlocks = async (req, res) => {
     try {
@@ -13269,7 +13722,16 @@ export const reorderScormBlocks = async (req, res) => {
 };
 
 
+// =====================================================
+// SECTION 5 — ASSET AND MEDIA MANAGEMENT
+// COMPLETE CONTROLLERS — 6 APIs
+// =====================================================
 
+
+// =====================================================
+// 18. CREATE SCORM ASSET UPLOAD URL
+// POST /assets/upload-url
+// =====================================================
 
 export const createScormAssetUploadUrl = async (req, res) => {
     try {
@@ -13388,7 +13850,14 @@ export const createScormAssetUploadUrl = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 19. CONFIRM SCORM ASSET UPLOAD
+// POST /assets/:assetId/confirm
+//
+// Supports:
+// 1. Initial upload confirmation
+// 2. Existing asset replacement confirmation
+// =====================================================
 
 export const confirmScormAssetUpload = async (req, res) => {
     try {
@@ -13784,7 +14253,10 @@ export const confirmScormAssetUpload = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 20. GET ALL SCORM ASSETS
+// GET /assets
+// =====================================================
 
 export const getScormAssets = async (req, res) => {
     try {
@@ -14103,7 +14575,12 @@ export const getScormAssets = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 21. GET SCORM ASSET BY ID
+// GET /assets/:assetId
+//
+// Always returns the current active media file.
+// =====================================================
 
 export const getScormAssetById = async (req, res) => {
     try {
@@ -14205,6 +14682,15 @@ export const getScormAssetById = async (req, res) => {
 };
 
 
+// =====================================================
+// 17. UPDATE SCORM ASSET
+// PATCH /assets/:assetId
+//
+// Supports:
+// 1. replace_file
+// 2. update_metadata
+// 3. cancel_replacement
+// =====================================================
 
 export const updateScormAsset = async (req, res) => {
     try {
@@ -14549,6 +15035,13 @@ export const updateScormAsset = async (req, res) => {
 };
 
 
+// =====================================================
+// 22. DELETE SCORM ASSET
+// DELETE /assets/:assetId
+//
+// Logical deletion only.
+// Physical S3 files are retained.
+// =====================================================
 
 export const deleteScormAsset = async (req, res) => {
     try {
@@ -14669,7 +15162,15 @@ export const deleteScormAsset = async (req, res) => {
 };
 
 
+// =====================================================
+// END OF ASSET AND MEDIA MANAGEMENT CONTROLLERS
+// =====================================================
 
+
+// =====================================================
+// 23. CREATE SCORM QUESTION
+// POST /lessons/:lessonId/questions
+// =====================================================
 
 export const createScormQuestion = async (req, res) => {
     try {
@@ -14765,7 +15266,10 @@ export const createScormQuestion = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 24. GET ALL ASSESSMENT QUESTIONS
+// GET /lessons/:lessonId/questions
+// =====================================================
 
 export const getScormQuestions = async (req, res) => {
     try {
@@ -14850,7 +15354,10 @@ export const getScormQuestions = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 25. GET SCORM QUESTION BY ID
+// GET /questions/:questionId
+// =====================================================
 
 export const getScormQuestionById = async (req, res) => {
     try {
@@ -14907,7 +15414,10 @@ export const getScormQuestionById = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 26. UPDATE SCORM QUESTION
+// PATCH /questions/:questionId
+// =====================================================
 
 export const updateScormQuestion = async (req, res) => {
     try {
@@ -15001,7 +15511,10 @@ export const updateScormQuestion = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 27. DELETE SCORM QUESTION
+// DELETE /questions/:questionId
+// =====================================================
 
 export const deleteScormQuestion = async (req, res) => {
     try {
@@ -15134,7 +15647,10 @@ export const deleteScormQuestion = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 28. REORDER SCORM QUESTIONS
+// PATCH /lessons/:lessonId/questions/reorder
+// =====================================================
 
 export const reorderScormQuestions = async (req, res) => {
     try {
@@ -15284,7 +15800,10 @@ export const reorderScormQuestions = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 29. UPDATE ASSESSMENT SETTINGS
+// PATCH /lessons/:lessonId/assessment-settings
+// =====================================================
 
 export const updateScormAssessmentSettings = async (req, res) => {
     try {
@@ -15357,7 +15876,10 @@ export const updateScormAssessmentSettings = async (req, res) => {
 
 
 
-
+// =====================================================
+// 31. VALIDATE SCORM COURSE
+// POST /courses/:courseId/validate
+// =====================================================
 
 export const validateScormCourse = async (req, res) => {
     try {
@@ -15402,10 +15924,25 @@ export const validateScormCourse = async (req, res) => {
 };
 
 
+// =====================================================
+// SECTION 8 — SCORM PACKAGE GENERATION AND EXPORT
+// SYNCHRONOUS ZIP GENERATION
+// =====================================================
 
 
-
-
+// =====================================================
+// 32. EXPORT SCORM COURSE
+// POST /courses/:courseId/export
+//
+// 1. Authorize course
+// 2. Validate course
+// 3. Retrieve latest course content
+// 4. Download media from S3
+// 5. Generate SCORM ZIP
+// 6. Upload ZIP to S3
+// 7. Save package information in PostgreSQL
+// 8. Return signed download URL
+// =====================================================
 
 export const exportScormCourse = async (req, res) => {
 
@@ -15826,7 +16363,14 @@ export const exportScormCourse = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 35. DOWNLOAD SCORM PACKAGE
+// GET /packages/:packageId/download
+//
+// Retrieves previously generated ZIP.
+// Generates a fresh signed S3 download URL.
+// Does not regenerate the package.
+// =====================================================
 
 export const downloadScormPackage = async (req, res) => {
 
@@ -15944,10 +16488,30 @@ export const downloadScormPackage = async (req, res) => {
 };
 
 
+// =====================================================
+// END OF SCORM PACKAGE GENERATION AND EXPORT
+// =====================================================
 
 
 
+// =====================================================
+// SECTION 10 — TRAINING ASSIGNMENT MANAGEMENT
+// =====================================================
 
+
+// =====================================================
+// 36. CREATE SCORM ASSIGNMENT
+// POST /assignments
+//
+// Supported assignment types:
+//
+// 1. Company
+// 2. Ship
+// 3. Individual
+//
+// Creates individual assignment records for
+// every eligible recipient.
+// =====================================================
 
 export const createScormAssignment = async (req, res) => {
 
@@ -16313,7 +16877,24 @@ export const createScormAssignment = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 37. GET SCORM ASSIGNMENTS
+// GET /assignments
+//
+// Superadmin: All assignments.
+// Admin: Own company assignments.
+// Subadmin: Own ship assignments.
+//
+// Supports:
+// - Pagination
+// - Course filter
+// - Company filter
+// - Ship filter
+// - User filter
+// - Assignment type filter
+// - Batch filter
+// - Assignment status filter
+// =====================================================
 
 export const getScormAssignments = async (req, res) => {
 
@@ -16376,7 +16957,25 @@ export const getScormAssignments = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 38. GET MY SCORM ASSIGNMENTS
+// GET /assignments/my
+//
+// Returns only assignments belonging to the
+// authenticated user.
+//
+// Includes:
+// - Course information
+// - Assignment date
+// - Due date
+// - Assignment status
+// - Latest training attempt
+// - Completion status
+// - Success status
+// - Progress percentage
+// - Score percentage
+// - Total learning time
+// =====================================================
 
 export const getMyScormAssignments = async (req, res) => {
 
@@ -16445,7 +17044,15 @@ export const getMyScormAssignments = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 39. CANCEL SCORM ASSIGNMENT
+// PATCH /assignments/:assignmentId/cancel
+//
+// Only active, unexpired assignments can be cancelled.
+//
+// Existing learner attempts, assessment results
+// and responses are preserved.
+// =====================================================
 
 export const cancelScormAssignment = async (req, res) => {
 
@@ -16686,11 +17293,21 @@ export const cancelScormAssignment = async (req, res) => {
 };
 
 
+// =====================================================
+// END OF TRAINING ASSIGNMENT MANAGEMENT
+// =====================================================
 
 
 
+// =====================================================
+// SECTION 11 — LEARNER RUNTIME AND PROGRESS TRACKING
+// =====================================================
 
 
+// =====================================================
+// 40. START SCORM TRAINING ATTEMPT
+// POST /assignments/:assignmentId/start
+// =====================================================
 
 export const startScormAttempt = scormRuntimeHandler(
     "start SCORM attempt",
@@ -16885,7 +17502,10 @@ export const startScormAttempt = scormRuntimeHandler(
 );
 
 
-
+// =====================================================
+// 41. RESUME SCORM TRAINING ATTEMPT
+// GET /attempts/:attemptId/resume
+// =====================================================
 
 export const resumeScormAttempt = scormRuntimeHandler(
     "resume SCORM attempt",
@@ -17040,7 +17660,10 @@ export const resumeScormAttempt = scormRuntimeHandler(
 );
 
 
-
+// =====================================================
+// 42. UPDATE SCORM ATTEMPT PROGRESS
+// PATCH /attempts/:attemptId/progress
+// =====================================================
 
 export const updateScormAttemptProgress = scormRuntimeHandler(
     "update SCORM attempt progress",
@@ -17297,7 +17920,10 @@ export const updateScormAttemptProgress = scormRuntimeHandler(
 );
 
 
-
+// =====================================================
+// 43. SUBMIT SCORM ASSESSMENT
+// POST /attempts/:attemptId/assessments/submit
+// =====================================================
 
 export const submitScormAssessment = scormRuntimeHandler(
     "submit SCORM assessment",
@@ -17780,7 +18406,10 @@ export const submitScormAssessment = scormRuntimeHandler(
 );
 
 
-
+// =====================================================
+// 44. FINISH SCORM TRAINING ATTEMPT
+// POST /attempts/:attemptId/finish
+// =====================================================
 
 export const finishScormAttempt = scormRuntimeHandler(
     "finish SCORM attempt",
@@ -17942,7 +18571,10 @@ export const finishScormAttempt = scormRuntimeHandler(
 );
 
 
-
+// =====================================================
+// 45. START SCORM ASSESSMENT
+// POST /attempts/:attemptId/assessments/start
+// =====================================================
 
 export const startScormAssessment = scormRuntimeHandler(
     "start SCORM assessment",
@@ -18278,7 +18910,10 @@ export const startScormAssessment = scormRuntimeHandler(
 );
 
 
-
+// =====================================================
+// 46. SUBMIT SCORM KNOWLEDGE CHECK
+// POST /attempts/:attemptId/knowledge-checks/:blockId/submit
+// =====================================================
 
 export const submitScormKnowledgeCheck = scormRuntimeHandler(
     "submit SCORM knowledge check",
@@ -18508,7 +19143,10 @@ export const submitScormKnowledgeCheck = scormRuntimeHandler(
 );
 
 
-
+// =====================================================
+// 47. UPDATE SCORM SESSION HEARTBEAT
+// PATCH /sessions/:sessionId/heartbeat
+// =====================================================
 
 export const updateScormSessionHeartbeat = scormRuntimeHandler(
     "update SCORM session heartbeat",
@@ -18621,7 +19259,10 @@ export const updateScormSessionHeartbeat = scormRuntimeHandler(
 );
 
 
-
+// =====================================================
+// 48. END SCORM LEARNING SESSION
+// POST /sessions/:sessionId/end
+// =====================================================
 
 export const endScormSession = scormRuntimeHandler(
     "end SCORM session",
@@ -18772,10 +19413,34 @@ export const endScormSession = scormRuntimeHandler(
 );
 
 
+// =====================================================
+// END OF LEARNER RUNTIME AND PROGRESS TRACKING
+// =====================================================
 
 
+// =====================================================
+// SECTION 12 — SCORM ANALYTICS
+// CONTROLLER FUNCTIONS
+// =====================================================
 
 
+// =====================================================
+// 49. GET SCORM TRAINING PERFORMANCE
+//
+// GET /analytics/training-performance
+//
+// Provides:
+// - Overall training statistics
+// - Assignment statistics
+// - Completion rates
+// - Training pass rates
+// - Assessment performance
+// - Average scores
+// - Learning duration
+// - Course, company or ship-wise breakdown
+//
+// Supports filtering and pagination.
+// =====================================================
 
 export const getScormTrainingPerformance = async (req, res) => {
 
@@ -19053,7 +19718,26 @@ export const getScormTrainingPerformance = async (req, res) => {
 };
 
 
-
+// =====================================================
+// 50. GET SCORM INDIVIDUAL LEARNER RESULTS
+//
+// GET /analytics/learner-results
+//
+// Provides:
+// - Learner identity
+// - Company and ship
+// - Assigned training
+// - Assignment status
+// - Training completion status
+// - Success status
+// - Assessment performance
+// - Training score
+// - Learning duration
+// - Start and completion timestamps
+//
+// One record per assignment.
+// Uses latest training attempt.
+// =====================================================
 
 export const getScormLearnerResults = async (req, res) => {
 
@@ -19384,3 +20068,6 @@ export const getScormLearnerResults = async (req, res) => {
 };
 
 
+// =====================================================
+// END OF SCORM ANALYTICS CONTROLLER FUNCTIONS
+// =====================================================
