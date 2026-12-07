@@ -2520,38 +2520,23 @@ async function generateScormAssetViewUrl(asset) {
 
     const command = new GetObjectCommand({
         Bucket: asset.s3_bucket,
-
         Key: asset.s3_key,
-
-        ...(asset.object_version
-            ? {
-                VersionId: asset.object_version
-            }
-            : {}),
-
-        ResponseContentType:
-            asset.mime_type,
-
+        ResponseContentType: asset.mime_type,
         ResponseContentDisposition:
             asset.asset_type === "document"
                 ? "attachment"
                 : "inline",
-
-        ResponseCacheControl:
-            "private, no-store"
+        ResponseCacheControl: "private, no-store"
     });
 
     const viewUrl = await getSignedUrl(
         getScormS3(),
         command,
-        {
-            expiresIn
-        }
+        { expiresIn }
     );
 
     return {
         viewUrl,
-
         expiresIn
     };
 }
