@@ -370,6 +370,7 @@ const EDITABLE_FIELDS = [
     "category",
     "learning_objectives",
     "target_audience",
+    "ship_types",
     "language",
     "estimated_duration_minutes",
     "cover_asset_id",
@@ -433,7 +434,8 @@ function getCourseMetadata(body, isCreate = false) {
         );
     }
 
-    // CATEGORY
+    // DEPARTMENT
+    // Stored in the existing category column.
 
     if (has(body, "category")) {
         data.category = validateText(
@@ -444,11 +446,30 @@ function getCourseMetadata(body, isCreate = false) {
         );
     }
 
-    // LEARNING OBJECTIVES AND TARGET AUDIENCE
+    // LEARNING OBJECTIVES
+
+    if (has(body, "learning_objectives")) {
+        if (
+            !Array.isArray(body.learning_objectives) ||
+            !body.learning_objectives.every(
+                item => typeof item === "string"
+            )
+        ) {
+            throw apiError(
+                400,
+                "learning_objectives must be an array of strings"
+            );
+        }
+
+        data.learning_objectives =
+            body.learning_objectives;
+    }
+
+    // TARGET RANKS AND SHIP TYPES
 
     for (const field of [
-        "learning_objectives",
-        "target_audience"
+        "target_audience",
+        "ship_types"
     ]) {
         if (has(body, field)) {
             if (
@@ -463,11 +484,21 @@ function getCourseMetadata(body, isCreate = false) {
                 );
             }
 
-            data[field] = body[field];
+            // Remove blank values, whitespace
+            // and duplicate selections.
+
+            data[field] = [
+                ...new Set(
+                    body[field]
+                        .map(item => item.trim())
+                        .filter(Boolean)
+                )
+            ];
         }
     }
 
     // LANGUAGE
+    // Retained for backward compatibility.
 
     if (has(body, "language")) {
         data.language = validateText(
@@ -478,6 +509,7 @@ function getCourseMetadata(body, isCreate = false) {
     }
 
     // ESTIMATED DURATION
+    // Retained for backward compatibility.
 
     if (has(body, "estimated_duration_minutes")) {
         const duration =
@@ -637,6 +669,7 @@ async function insertCourse(
             category,
             learning_objectives,
             target_audience,
+            ship_types,
             language,
             estimated_duration_minutes,
             cover_asset_id,
@@ -655,15 +688,16 @@ async function insertCourse(
             $5,
             $6::jsonb,
             $7::jsonb,
-            $8,
+            $8::text[],
             $9,
             $10,
-            $11::jsonb,
+            $11,
             $12::jsonb,
             $13::jsonb,
-            $14,
+            $14::jsonb,
             $15,
-            $15
+            $16,
+            $16
         )
         RETURNING *
         `,
@@ -673,15 +707,27 @@ async function insertCourse(
             data.title,
             data.description ?? null,
             data.category ?? null,
+
             json(data.learning_objectives ?? []),
+
             json(data.target_audience ?? []),
+
+            data.ship_types ?? [],
+
             data.language ?? "en",
+
             data.estimated_duration_minutes ?? null,
+
             data.cover_asset_id ?? null,
+
             json(data.theme_config ?? {}),
+
             json(data.navigation_config ?? {}),
+
             json(data.completion_config ?? {}),
+
             data.schema_version ?? 1,
+
             userId
         ]
     );
@@ -10802,7 +10848,10 @@ async function attachScormLearnerCoverUrls(rows) {
 }
 export const getAvailableScormCourses = async (req, res) => {
     try {
-        const actor = await getScormAssignmentActor(req, false);
+        const actor = await getScormAssignmentActor(
+            req,
+            false
+        );
 
         const params = [];
 
@@ -10825,6 +10874,7 @@ export const getAvailableScormCourses = async (req, res) => {
                 c.category,
                 c.learning_objectives,
                 c.target_audience,
+                c.ship_types,
                 c.language,
                 c.estimated_duration_minutes,
                 c.cover_asset_id,
@@ -10859,9 +10909,15 @@ export const getAvailableScormCourses = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            message: "Available training retrieved successfully",
+
+            message:
+                "Available training retrieved successfully",
+
             count: result.rows.length,
-            data: await attachScormLearnerCoverUrls(result.rows)
+
+            data: await attachScormLearnerCoverUrls(
+                result.rows
+            )
         });
 
     } catch (error) {
