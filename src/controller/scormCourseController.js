@@ -5123,21 +5123,16 @@ async function downloadScormExportAsset(
     // STEP 2: RETRIEVE CURRENT S3 OBJECT
     // =============================================
 
+    // Retrieve the current object without VersionId.
+    // This requires s3:GetObject instead of
+    // s3:GetObjectVersion permission.
+
     const command = new GetObjectCommand({
 
-        Bucket:
-            asset.s3_bucket,
+        Bucket: asset.s3_bucket,
 
-        Key:
-            asset.s3_key,
+        Key: asset.s3_key
 
-        ...(asset.object_version
-
-            ? {
-                VersionId: asset.object_version
-            }
-
-            : {})
     });
 
     const object = await getScormS3().send(
