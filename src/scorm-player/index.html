@@ -3,15 +3,351 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
     <title>SCORM Training</title>
+
     <link rel="stylesheet" href="./styles.css" />
+
+    <style>
+        /* =============================================
+           INITIAL EXPORT PAGE
+        ============================================= */
+
+        body {
+            margin: 0;
+            min-width: 0;
+            min-height: 100vh;
+            font-family: "Inter", system-ui, -apple-system,
+                BlinkMacSystemFont, "Segoe UI", sans-serif;
+            background: #f7faf9;
+            color: #0f172a;
+        }
+
+        #root {
+            min-height: 100vh;
+            min-height: 100dvh;
+        }
+
+        /* =============================================
+           INITIAL LOADING SCREEN
+        ============================================= */
+
+        .export-loading {
+            box-sizing: border-box;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            min-height: 100dvh;
+            padding: 24px;
+
+            background:
+                radial-gradient(
+                    ellipse at top left,
+                    rgba(209, 250, 229, 0.65),
+                    transparent 50%
+                ),
+                radial-gradient(
+                    ellipse at bottom right,
+                    rgba(186, 230, 253, 0.55),
+                    transparent 50%
+                ),
+                #f8fafc;
+        }
+
+        /* =============================================
+           LOADING CARD
+        ============================================= */
+
+        .export-loading-card {
+            box-sizing: border-box;
+            width: 100%;
+            max-width: 460px;
+
+            padding: 48px 32px;
+
+            background: rgba(255, 255, 255, 0.95);
+            border: 1px solid #dde7e3;
+            border-radius: 24px;
+
+            box-shadow:
+                0 4px 12px rgba(15, 23, 42, 0.03),
+                0 16px 48px rgba(15, 23, 42, 0.05);
+
+            text-align: center;
+        }
+
+        /* =============================================
+           LOADING ICON
+        ============================================= */
+
+        .export-loading-icon {
+            position: relative;
+
+            display: flex;
+            align-items: center;
+            justify-content: center;
+
+            width: 100px;
+            height: 100px;
+
+            margin: 0 auto 28px;
+
+            border: 1px solid #d1e9df;
+            border-radius: 24px;
+
+            background: linear-gradient(
+                135deg,
+                #ecfdf5,
+                #f0f9ff
+            );
+
+            color: #0f766e;
+        }
+
+        /* =============================================
+           SPINNER
+        ============================================= */
+
+        .export-spinner-track,
+        .export-spinner {
+            position: absolute;
+            box-sizing: border-box;
+
+            width: 76px;
+            height: 76px;
+
+            border-radius: 50%;
+            border: 3px solid #d5eee5;
+        }
+
+        .export-spinner {
+            border-color: transparent;
+            border-top-color: #0f766e;
+            border-right-color: #34d399;
+
+            animation: export-spin 1s linear infinite;
+        }
+
+        @keyframes export-spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
+
+        /* =============================================
+           LOADING TYPOGRAPHY
+        ============================================= */
+
+        .export-loading-label {
+            margin: 0 0 12px;
+
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 2px;
+            text-transform: uppercase;
+
+            color: #0f766e;
+        }
+
+        .export-loading-title {
+            margin: 0;
+
+            font-size: 26px;
+            font-weight: 650;
+            line-height: 1.3;
+            letter-spacing: -0.6px;
+
+            color: #0f172a;
+        }
+
+        .export-loading-description {
+            max-width: 320px;
+
+            margin: 14px auto 0;
+
+            font-size: 14px;
+            line-height: 1.8;
+
+            color: #64748b;
+        }
+
+        /* =============================================
+           LOADING DOTS
+        ============================================= */
+
+        .export-loading-dots {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 7px;
+
+            margin-top: 28px;
+        }
+
+        .export-loading-dots span {
+            width: 8px;
+            height: 8px;
+
+            border-radius: 50%;
+            background: #34d399;
+
+            animation: export-pulse 1.4s ease-in-out infinite;
+        }
+
+        .export-loading-dots span:nth-child(2) {
+            background: #14b8a6;
+            animation-delay: 0.15s;
+        }
+
+        .export-loading-dots span:nth-child(3) {
+            background: #0f766e;
+            animation-delay: 0.3s;
+        }
+
+        @keyframes export-pulse {
+            0%, 60%, 100% {
+                opacity: 0.45;
+                transform: translateY(0);
+            }
+
+            30% {
+                opacity: 1;
+                transform: translateY(-5px);
+            }
+        }
+
+        /* =============================================
+           NOSCRIPT MESSAGE
+        ============================================= */
+
+        .export-noscript {
+            box-sizing: border-box;
+
+            max-width: 520px;
+            margin: 24px auto;
+            padding: 20px;
+
+            border: 1px solid #fecaca;
+            border-radius: 12px;
+
+            background: #fef2f2;
+            color: #991b1b;
+
+            font-size: 14px;
+            line-height: 1.7;
+        }
+
+        /* =============================================
+           RESPONSIVE DESIGN
+        ============================================= */
+
+        @media (max-width: 480px) {
+            .export-loading {
+                padding: 16px;
+            }
+
+            .export-loading-card {
+                padding: 36px 24px;
+                border-radius: 20px;
+            }
+
+            .export-loading-title {
+                font-size: 23px;
+            }
+        }
+
+        /* =============================================
+           REDUCED MOTION ACCESSIBILITY
+        ============================================= */
+
+        @media (prefers-reduced-motion: reduce) {
+            .export-spinner,
+            .export-loading-dots span {
+                animation: none;
+            }
+        }
+    </style>
 </head>
+
 <body>
+
+    <!-- EXISTING REACT ROOT -->
+
     <div id="root">
-        <p role="status">Loading training…</p>
+
+        <!-- INITIAL LOADING SCREEN -->
+
+        <main class="export-loading" role="status">
+
+            <section class="export-loading-card">
+
+                <!-- LOADING ICON -->
+
+                <div class="export-loading-icon" aria-hidden="true">
+
+                    <span class="export-spinner-track"></span>
+
+                    <span class="export-spinner"></span>
+
+                    <svg
+                        width="34"
+                        height="34"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                    >
+                        <path d="m12 3 10 5-10 5L2 8l10-5Z" />
+                        <path d="M6 10v6c3 3 9 3 12 0v-6" />
+                        <path d="M22 8v6" />
+                    </svg>
+
+                </div>
+
+                <!-- LOADING CONTENT -->
+
+                <p class="export-loading-label">
+                    E-Module Learning
+                </p>
+
+                <h1 class="export-loading-title">
+                    Loading training…
+                </h1>
+
+                <p class="export-loading-description">
+                    Preparing your learning experience.
+                </p>
+
+                <!-- ANIMATED LOADING DOTS -->
+
+                <div class="export-loading-dots" aria-hidden="true">
+                    <span></span>
+                    <span></span>
+                    <span></span>
+                </div>
+
+            </section>
+
+        </main>
+
     </div>
-    <noscript>This training requires JavaScript. Enable it and relaunch from your LMS.</noscript>
+
+    <!-- EXISTING JAVASCRIPT REQUIREMENT -->
+
+    <noscript>
+        <div class="export-noscript">
+            This training requires JavaScript.
+            Enable it and relaunch from your LMS.
+        </div>
+    </noscript>
+
+    <!-- EXISTING SCRIPT LOADING ORDER — UNCHANGED -->
+
     <script src="./course-data.js"></script>
     <script src="./player.js"></script>
+
 </body>
 </html>
