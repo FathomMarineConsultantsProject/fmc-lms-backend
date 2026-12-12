@@ -26,7 +26,21 @@ import {
   assignCourseToUsers,
   getMyAssignedCourses,
   getMyCompletedAssignedCourses,
-  assignCourseToShips
+  assignCourseToShips,
+    // COMMENTS
+    createCourseComment,
+    getCourseComments,
+    getCourseCommentReplies,
+    updateCourseComment,
+    deleteCourseComment,
+
+    // RATINGS AND REVIEWS
+    upsertCourseReview,
+    getMyCourseReview,
+    getCourseReviews,
+    deleteMyCourseReview,
+    getCourseRatingSummary,
+    moderateCourseReview
 
 } from "../controller/coursesController.js";
 import { getCourseAssessment, generateCourseAssessment } from "../controller/coursesController.js";
@@ -149,6 +163,92 @@ router.post(
     '/:courseId/assign-to-ships', 
     requireAuth,
     assignCourseToShips
+);
+
+// =====================================================
+// COURSE COMMENTS
+// =====================================================
+
+// Create comment or reply
+router.post(
+    "/:courseId/comments",
+    requireAuth,
+    createCourseComment
+);
+
+// Get all root comments
+router.get(
+    "/:courseId/comments",
+    requireAuth,
+    getCourseComments
+);
+
+// Get replies to a comment
+router.get(
+    "/:courseId/comments/:commentId/replies",
+    requireAuth,
+    getCourseCommentReplies
+);
+
+// Update comment
+router.patch(
+    "/:courseId/comments/:commentId",
+    requireAuth,
+    updateCourseComment
+);
+
+// Delete comment
+router.delete(
+    "/:courseId/comments/:commentId",
+    requireAuth,
+    deleteCourseComment
+);
+
+
+// =====================================================
+// COURSE RATINGS AND REVIEWS
+// =====================================================
+
+// Create or update rating and review
+router.put(
+    "/:courseId/reviews/me",
+    requireAuth,
+    upsertCourseReview
+);
+
+// Get logged-in user's review
+router.get(
+    "/:courseId/reviews/me",
+    requireAuth,
+    getMyCourseReview
+);
+
+// Delete logged-in user's review
+router.delete(
+    "/:courseId/reviews/me",
+    requireAuth,
+    deleteMyCourseReview
+);
+
+// Get all written reviews
+router.get(
+    "/:courseId/reviews",
+    requireAuth,
+    getCourseReviews
+);
+
+// Get average rating and rating distribution
+router.get(
+    "/:courseId/ratings/summary",
+    requireAuth,
+    getCourseRatingSummary
+);
+
+// Admin review moderation
+router.delete(
+    "/:courseId/reviews/:reviewId",
+    requireAuth,
+    moderateCourseReview
 );
 
 export default router;

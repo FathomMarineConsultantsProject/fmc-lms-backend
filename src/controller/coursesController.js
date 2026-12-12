@@ -412,6 +412,439 @@ function toDateOnlyString(dateInput) {
   return `${year}-${month}-${day}`;
 }
 
+
+// ============================================================
+// COURSE ENGAGEMENT - HELPER FUNCTIONS
+// ============================================================
+
+
+// ============================================================
+// 1. ERROR HANDLING
+// ============================================================
+
+function engagementError(status, message) {
+    const error = new Error(message);
+    error.engagementStatus = status;
+    return error;
+}
+
+
+// ============================================================
+// 2. ID VALIDATION
+// ============================================================
+
+function engagementId(value, name) {
+
+    // Preserve BIGINT identifiers without JavaScript precision loss
+
+    if (
+        typeof value !== "string" &&
+        !Number.isSafeInteger(value)
+    ) {
+        throw engagementError(400, `Invalid ${name}`);
+    }
+
+    const text = String(value);
+
+    if (
+        !/^[1-9][0-9]{0,18}$/.test(text) ||
+        BigInt(text) > 9223372036854775807n
+    ) {
+        throw engagementError(400, `Invalid ${name}`);
+    }
+
+    return text;
+}
+
+
+// ============================================================
+// 3. COMMENT AND REVIEW TEXT VALIDATION
+// ============================================================
+
+function engagementText(value, name, optional = false) {
+
+    // Allow empty values for optional written reviews
+
+    if (
+        optional &&
+        (
+            value == null ||
+            (typeof value === "string" && !value.trim())
+        )
+    ) {
+        return null;
+    }
+
+    // Validate required text and maximum length
+
+    if (
+        typeof value !== "string" ||
+        !value.trim() ||
+        [...value.trim()].length > 2000 ||
+        value.includes("\0")
+    ) {
+        throw engagementError(
+            400,
+            `${name} must contain 1 to 2000 characters`
+        );
+    }
+
+    return value.trim();
+}
+
+
+// ============================================================
+// 4. COURSE ENGAGEMENT ACCESS AND AUTHORIZATION
+// ============================================================
+
+async function getCourseEngagementContext(req, client) {
+
+    // Extract authenticated user ID
+
+    const authId = getAuthUserId(req);
+
+    if (!authId) {
+        throw engagementError(401, "Unauthorized");
+    }
+
+    const userId = engagementId(authId, "user ID");
+
+    // users.user_id is INTEGER in PostgreSQL
+
+    if (BigInt(userId) > 2147483647n) {
+        throw engagementError(
+            401,
+            "Invalid authenticated user"
+        );
+    }
+
+    // Validate course ID
+
+    const courseId = engagementId(
+        req.params.courseId,
+        "course ID"
+    );
+
+    // Fetch current user information from the database
+
+    const userResult = await client.query(
+        `
+        SELECT
+            user_id,
+            role_id,
+            company_id,
+            ship_id
+        FROM users
+        WHERE user_id = $1
+        FOR SHARE
+        `,
+        [userId]
+    );
+
+    const user = userResult.rows[0];
+
+    if (!user) {
+        throw engagementError(401, "Unauthorized");
+    }
+
+    // Validate role
+
+    const roleId = Number(user.role_id);
+
+    if (![1, 2, 3, 4].includes(roleId)) {
+        throw engagementError(403, "Access denied");
+    }
+
+    // Non-superadmins must belong to a company
+
+    if (roleId !== 1 && !user.company_id) {
+        throw engagementError(
+            403,
+            "Company access required"
+        );
+    }
+
+    // Apply existing course access and scoping rules
+
+    const scopedReq = { user };
+
+    const params = [courseId];
+
+    const scope = addScopeWhere(
+        scopedReq,
+        "c",
+        params,
+        {
+            includeGlobal: true
+        }
+    );
+
+    // Validate course existence and access
+
+    const courseResult = await client.query(
+        `
+        SELECT
+            c.id,
+            c.company_id,
+            c.ship_id
+        FROM courses c
+        WHERE c.id = $1
+          AND c.deleted_at IS NULL
+        ${scope}
+        FOR SHARE
+        `,
+        params
+    );
+
+    const course = courseResult.rows[0];
+
+    if (!course) {
+        throw engagementError(
+            404,
+            "Course not found"
+        );
+    }
+
+    // Return authenticated engagement context
+
+    return {
+
+        courseId,
+
+        userId: user.user_id,
+
+        roleId,
+
+        isSuperadmin: roleId === 1,
+
+        canModerate: [1, 2, 3].includes(roleId),
+
+        companyId:
+            course.company_id ??
+            user.company_id ??
+            null
+    };
+}
+
+
+// ============================================================
+// 5. COURSE ENGAGEMENT SCOPE PARAMETERS
+// ============================================================
+
+function engagementScope(ctx) {
+
+    return [
+        ctx.courseId,
+        ctx.isSuperadmin,
+        ctx.companyId
+    ];
+}
+
+
+// ============================================================
+// 6. COMPANY-LEVEL DATA VISIBILITY
+// ============================================================
+
+function engagementVisibility(alias) {
+
+    return `
+        (
+            $2::boolean
+            OR ${alias}.company_id
+                IS NOT DISTINCT FROM $3::uuid
+        )
+    `;
+}
+
+
+// ============================================================
+// 7. COMMENT AND REVIEW OWNERSHIP
+// ============================================================
+
+function engagementOwner(ctx, row) {
+
+    return String(row.user_id) === String(ctx.userId);
+}
+
+
+// ============================================================
+// 8. TRANSACTION MANAGEMENT AND COMMON RESPONSE HANDLING
+// ============================================================
+
+async function runCourseEngagement(req, res, operation) {
+
+    let client;
+
+    try {
+
+        // Acquire database connection
+
+        client = await db.connect();
+
+        // Start transaction
+
+        await client.query("BEGIN");
+
+        // Validate authentication and course access
+
+        const ctx = await getCourseEngagementContext(
+            req,
+            client
+        );
+
+        // Execute controller operation
+
+        const result = await operation(client, ctx);
+
+        // Commit transaction
+
+        await client.query("COMMIT");
+
+        // Return successful response
+
+        return res
+            .status(result.status ?? 200)
+            .json({
+                success: true,
+                ...result.body
+            });
+
+    } catch (error) {
+
+        // Roll back transaction on failure
+
+        if (client) {
+
+            try {
+
+                await client.query("ROLLBACK");
+
+            } catch (rollbackError) {
+
+                console.error(
+                    "Course engagement rollback:",
+                    rollbackError
+                );
+            }
+        }
+
+        // Determine HTTP status code
+
+        const status = error.engagementStatus || 500;
+
+        // Log unexpected server errors
+
+        if (status === 500) {
+
+            console.error(
+                "Course engagement error:",
+                error
+            );
+        }
+
+        // Return error response
+
+        return res.status(status).json({
+
+            success: false,
+
+            message:
+                status === 500
+                    ? "Course engagement request failed"
+                    : error.message
+        });
+
+    } finally {
+
+        // Release database connection
+
+        if (client) {
+            client.release();
+        }
+    }
+}
+
+
+// ============================================================
+// 9. FIND AND VALIDATE COURSE COMMENT
+// ============================================================
+
+async function findEngagementComment(
+    client,
+    ctx,
+    commentId,
+    lock = false
+) {
+
+    const result = await client.query(
+        `
+        SELECT cc.*
+
+        FROM course_comments cc
+
+        WHERE cc.course_id = $1
+
+          AND ${engagementVisibility("cc")}
+
+          AND cc.comment_id = $4
+
+          AND cc.deleted_at IS NULL
+
+        ${lock ? "FOR UPDATE" : ""}
+        `,
+        [
+            ...engagementScope(ctx),
+            commentId
+        ]
+    );
+
+    // Validate comment existence and accessibility
+
+    if (!result.rows[0]) {
+
+        throw engagementError(
+            404,
+            "Comment not found"
+        );
+    }
+
+    return result.rows[0];
+}
+
+
+// ============================================================
+// 10. COURSE RATING AND REVIEW ELIGIBILITY
+// ============================================================
+
+async function canReviewCourse(client, ctx) {
+
+    const result = await client.query(
+        `
+        SELECT EXISTS (
+
+            SELECT 1
+
+            FROM course_enrollments ce
+
+            WHERE ce.course_id = $1
+
+              AND ce.user_id = $2
+
+              AND ce.completion_status = 'completed'
+
+              AND (${genuineEnrollment()})
+
+        ) AS eligible
+        `,
+        [
+            ctx.courseId,
+            ctx.userId
+        ]
+    );
+
+    return result.rows[0]?.eligible === true;
+}
+//=====================================================================
 export async function createCourse(req, res) {
   const client = await db.connect();
 
@@ -2703,4 +3136,1032 @@ export async function assignCourseToShips(req, res) {
   } finally {
     client.release();
   }
+}
+
+
+// ============================================================
+// COURSE COMMENTS
+// ============================================================
+
+
+// ============================================================
+// 1. CREATE COURSE COMMENT OR REPLY
+// POST /api/courses/:courseId/comments
+// ============================================================
+
+export async function createCourseComment(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            const text = engagementText(
+                req.body?.comment_text,
+                "comment_text"
+            );
+
+            const parentId =
+                req.body?.parent_comment_id == null
+                    ? null
+                    : engagementId(
+                        req.body.parent_comment_id,
+                        "parent comment ID"
+                    );
+
+            let companyId = ctx.companyId;
+
+            // Validate parent comment when creating a reply
+
+            if (parentId !== null) {
+
+                const parent = await findEngagementComment(
+                    client,
+                    ctx,
+                    parentId,
+                    true
+                );
+
+                // Restrict replies to a single level
+
+                if (parent.parent_comment_id !== null) {
+
+                    throw engagementError(
+                        400,
+                        "Replies are limited to one level"
+                    );
+                }
+
+                // Maintain the parent comment's company scope
+
+                companyId = parent.company_id;
+            }
+
+            // Insert comment or reply
+
+            const result = await client.query(
+                `
+                INSERT INTO course_comments (
+                    course_id,
+                    user_id,
+                    company_id,
+                    parent_comment_id,
+                    comment_text
+                )
+                VALUES ($1, $2, $3, $4, $5)
+                RETURNING *
+                `,
+                [
+                    ctx.courseId,
+                    ctx.userId,
+                    companyId,
+                    parentId,
+                    text
+                ]
+            );
+
+            return {
+
+                status: 201,
+
+                body: {
+
+                    message: parentId
+                        ? "Reply added successfully"
+                        : "Comment added successfully",
+
+                    comment: result.rows[0]
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// 2. GET ALL COURSE COMMENTS
+// GET /api/courses/:courseId/comments
+// ============================================================
+
+export async function getCourseComments(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            const result = await client.query(
+                `
+                SELECT
+                    cc.comment_id,
+                    cc.course_id,
+                    cc.user_id,
+                    cc.company_id,
+                    cc.parent_comment_id,
+                    cc.comment_text,
+                    cc.created_at,
+                    cc.updated_at,
+
+                    u.full_name,
+
+                    (
+                        SELECT COUNT(*)::int
+
+                        FROM course_comments r
+
+                        WHERE r.course_id = cc.course_id
+
+                          AND r.parent_comment_id =
+                              cc.comment_id
+
+                          AND r.company_id
+                              IS NOT DISTINCT FROM cc.company_id
+
+                          AND r.deleted_at IS NULL
+
+                    ) AS reply_count
+
+                FROM course_comments cc
+
+                JOIN users u
+                    ON u.user_id = cc.user_id
+
+                WHERE cc.course_id = $1
+
+                  AND ${engagementVisibility("cc")}
+
+                  AND cc.parent_comment_id IS NULL
+
+                  AND cc.deleted_at IS NULL
+
+                ORDER BY
+                    cc.created_at DESC,
+                    cc.comment_id DESC
+                `,
+                engagementScope(ctx)
+            );
+
+            // Add comment-level permissions
+
+            const comments = result.rows.map(row => ({
+
+                ...row,
+
+                can_edit: engagementOwner(ctx, row),
+
+                can_delete:
+                    engagementOwner(ctx, row) ||
+                    ctx.canModerate
+            }));
+
+            return {
+
+                body: {
+
+                    message: "Comments fetched successfully",
+
+                    total_comments: comments.length,
+
+                    comments
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// 3. GET ALL COURSE COMMENT REPLIES
+// GET /api/courses/:courseId/comments/:commentId/replies
+// ============================================================
+
+export async function getCourseCommentReplies(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            // Validate comment ID
+
+            const commentId = engagementId(
+                req.params.commentId,
+                "comment ID"
+            );
+
+            // Validate parent comment and access
+
+            const parent = await findEngagementComment(
+                client,
+                ctx,
+                commentId,
+                true
+            );
+
+            // Only root comments can have replies
+
+            if (parent.parent_comment_id !== null) {
+
+                throw engagementError(
+                    400,
+                    "Only root comments have replies"
+                );
+            }
+
+            // Fetch all active replies
+
+            const result = await client.query(
+                `
+                SELECT
+                    cc.comment_id,
+                    cc.course_id,
+                    cc.user_id,
+                    cc.company_id,
+                    cc.parent_comment_id,
+                    cc.comment_text,
+                    cc.created_at,
+                    cc.updated_at,
+
+                    u.full_name
+
+                FROM course_comments cc
+
+                JOIN users u
+                    ON u.user_id = cc.user_id
+
+                WHERE cc.course_id = $1
+
+                  AND ${engagementVisibility("cc")}
+
+                  AND cc.parent_comment_id = $4
+
+                  AND cc.deleted_at IS NULL
+
+                  AND cc.company_id
+                      IS NOT DISTINCT FROM $5::uuid
+
+                ORDER BY
+                    cc.created_at ASC,
+                    cc.comment_id ASC
+                `,
+                [
+                    ...engagementScope(ctx),
+                    commentId,
+                    parent.company_id
+                ]
+            );
+
+            // Add reply-level permissions
+
+            const replies = result.rows.map(row => ({
+
+                ...row,
+
+                can_edit: engagementOwner(ctx, row),
+
+                can_delete:
+                    engagementOwner(ctx, row) ||
+                    ctx.canModerate
+            }));
+
+            return {
+
+                body: {
+
+                    message: "Replies fetched successfully",
+
+                    total_replies: replies.length,
+
+                    replies
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// 4. UPDATE COURSE COMMENT OR REPLY
+// PATCH /api/courses/:courseId/comments/:commentId
+// ============================================================
+
+export async function updateCourseComment(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            // Validate comment ID
+
+            const commentId = engagementId(
+                req.params.commentId,
+                "comment ID"
+            );
+
+            // Validate updated comment text
+
+            const text = engagementText(
+                req.body?.comment_text,
+                "comment_text"
+            );
+
+            // Validate comment existence and access
+
+            const row = await findEngagementComment(
+                client,
+                ctx,
+                commentId,
+                true
+            );
+
+            // Only the author can edit the comment
+
+            if (!engagementOwner(ctx, row)) {
+
+                throw engagementError(
+                    403,
+                    "You can edit only your own comments"
+                );
+            }
+
+            // Update comment or reply
+
+            const result = await client.query(
+                `
+                UPDATE course_comments
+
+                SET comment_text = $1
+
+                WHERE course_id = $2
+
+                  AND comment_id = $3
+
+                  AND deleted_at IS NULL
+
+                RETURNING *
+                `,
+                [
+                    text,
+                    ctx.courseId,
+                    commentId
+                ]
+            );
+
+            return {
+
+                body: {
+
+                    message: "Comment updated successfully",
+
+                    comment: result.rows[0]
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// 5. DELETE COURSE COMMENT OR REPLY
+// DELETE /api/courses/:courseId/comments/:commentId
+// ============================================================
+
+export async function deleteCourseComment(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            // Validate comment ID
+
+            const commentId = engagementId(
+                req.params.commentId,
+                "comment ID"
+            );
+
+            // Validate comment existence and access
+
+            const row = await findEngagementComment(
+                client,
+                ctx,
+                commentId,
+                true
+            );
+
+            // Author or authorized moderator can delete
+
+            if (
+                !engagementOwner(ctx, row) &&
+                !ctx.canModerate
+            ) {
+
+                throw engagementError(
+                    403,
+                    "You cannot delete this comment"
+                );
+            }
+
+            // Soft-delete comment and its direct replies
+
+            const result = await client.query(
+                `
+                UPDATE course_comments
+
+                SET
+                    deleted_at = NOW(),
+                    deleted_by = $1
+
+                WHERE course_id = $2
+
+                  AND deleted_at IS NULL
+
+                  AND company_id
+                      IS NOT DISTINCT FROM $4::uuid
+
+                  AND (
+                      comment_id = $3
+                      OR parent_comment_id = $3
+                  )
+                `,
+                [
+                    ctx.userId,
+                    ctx.courseId,
+                    commentId,
+                    row.company_id
+                ]
+            );
+
+            return {
+
+                body: {
+
+                    message: "Comment deleted successfully",
+
+                    deleted_count: result.rowCount
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// COURSE RATINGS & REVIEWS
+// ============================================================
+
+
+// ============================================================
+// 1. CREATE OR UPDATE COURSE RATING AND REVIEW
+// PUT /api/courses/:courseId/reviews/me
+// ============================================================
+
+export async function upsertCourseReview(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            const rating = req.body?.rating;
+
+            // Validate rating
+
+            if (
+                !Number.isInteger(rating) ||
+                rating < 1 ||
+                rating > 5
+            ) {
+
+                throw engagementError(
+                    400,
+                    "rating must be an integer between 1 and 5"
+                );
+            }
+
+            // Validate optional written review
+
+            const text = engagementText(
+                req.body?.review_text,
+                "review_text",
+                true
+            );
+
+            // Verify training completion and enrollment eligibility
+
+            if (!await canReviewCourse(client, ctx)) {
+
+                throw engagementError(
+                    403,
+                    "Complete an eligible training before submitting a review"
+                );
+            }
+
+            // Insert new review or update existing review
+
+            const result = await client.query(
+                `
+                INSERT INTO course_reviews (
+                    course_id,
+                    user_id,
+                    company_id,
+                    rating,
+                    review_text
+                )
+
+                VALUES ($1, $2, $3, $4, $5)
+
+                ON CONFLICT (course_id, user_id)
+
+                DO UPDATE SET
+
+                    rating = EXCLUDED.rating,
+
+                    review_text = EXCLUDED.review_text,
+
+                    deleted_at = NULL,
+
+                    deleted_by = NULL
+
+                WHERE course_reviews.company_id
+                      IS NOT DISTINCT FROM EXCLUDED.company_id
+
+                  AND (
+                      course_reviews.deleted_at IS NULL
+
+                      OR course_reviews.deleted_by =
+                         EXCLUDED.user_id
+                  )
+
+                RETURNING *
+                `,
+                [
+                    ctx.courseId,
+                    ctx.userId,
+                    ctx.companyId,
+                    rating,
+                    text
+                ]
+            );
+
+            // Prevent restoration of reviews removed by moderators
+
+            if (!result.rowCount) {
+
+                throw engagementError(
+                    409,
+                    "Review cannot be restored or updated. Contact an administrator."
+                );
+            }
+
+            return {
+
+                body: {
+
+                    message: "Rating and review saved successfully",
+
+                    review: result.rows[0]
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// 2. GET LOGGED-IN USER'S COURSE REVIEW
+// GET /api/courses/:courseId/reviews/me
+// ============================================================
+
+export async function getMyCourseReview(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            // Fetch logged-in user's active review
+
+            const result = await client.query(
+                `
+                SELECT cr.*
+
+                FROM course_reviews cr
+
+                WHERE cr.course_id = $1
+
+                  AND ${engagementVisibility("cr")}
+
+                  AND cr.user_id = $4
+
+                  AND cr.deleted_at IS NULL
+                `,
+                [
+                    ...engagementScope(ctx),
+                    ctx.userId
+                ]
+            );
+
+            // Check whether user is eligible to submit a review
+
+            const eligible = await canReviewCourse(
+                client,
+                ctx
+            );
+
+            return {
+
+                body: {
+
+                    message: "Review fetched successfully",
+
+                    review: result.rows[0] ?? null,
+
+                    can_review: eligible
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// 3. GET ALL COURSE REVIEWS
+// GET /api/courses/:courseId/reviews
+// ============================================================
+
+export async function getCourseReviews(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            const rating = req.query?.rating;
+
+            // Validate optional rating filter
+
+            if (
+                rating !== undefined &&
+                (
+                    typeof rating !== "string" ||
+                    !/^[1-5]$/.test(rating)
+                )
+            ) {
+
+                throw engagementError(
+                    400,
+                    "Invalid rating filter"
+                );
+            }
+
+            // Default sorting
+
+            const sort = req.query?.sort ?? "latest";
+
+            // Allowlisted sorting options
+
+            const orders = new Map([
+
+                [
+                    "latest",
+                    "cr.created_at DESC, cr.review_id DESC"
+                ],
+
+                [
+                    "oldest",
+                    "cr.created_at ASC, cr.review_id ASC"
+                ],
+
+                [
+                    "highest",
+                    "cr.rating DESC, cr.review_id DESC"
+                ],
+
+                [
+                    "lowest",
+                    "cr.rating ASC, cr.review_id DESC"
+                ]
+            ]);
+
+            // Validate sorting parameter
+
+            if (!orders.has(sort)) {
+
+                throw engagementError(
+                    400,
+                    "Invalid review sort"
+                );
+            }
+
+            // Fetch all active written reviews
+
+            const result = await client.query(
+                `
+                SELECT
+                    cr.review_id,
+                    cr.course_id,
+                    cr.user_id,
+                    cr.company_id,
+                    cr.rating,
+                    cr.review_text,
+                    cr.created_at,
+                    cr.updated_at,
+
+                    u.full_name
+
+                FROM course_reviews cr
+
+                JOIN users u
+                    ON u.user_id = cr.user_id
+
+                WHERE cr.course_id = $1
+
+                  AND ${engagementVisibility("cr")}
+
+                  AND cr.deleted_at IS NULL
+
+                  AND cr.review_text IS NOT NULL
+
+                  AND (
+                      $4::smallint IS NULL
+
+                      OR cr.rating = $4::smallint
+                  )
+
+                ORDER BY ${orders.get(sort)}
+                `,
+                [
+                    ...engagementScope(ctx),
+                    rating ?? null
+                ]
+            );
+
+            // Add review-level permissions
+
+            const reviews = result.rows.map(row => ({
+
+                ...row,
+
+                can_edit: engagementOwner(ctx, row),
+
+                can_delete:
+                    engagementOwner(ctx, row) ||
+                    ctx.canModerate
+            }));
+
+            return {
+
+                body: {
+
+                    message: "Reviews fetched successfully",
+
+                    total_reviews: reviews.length,
+
+                    reviews
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// 4. DELETE LOGGED-IN USER'S COURSE REVIEW
+// DELETE /api/courses/:courseId/reviews/me
+// ============================================================
+
+export async function deleteMyCourseReview(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            // Soft-delete logged-in user's rating and review
+
+            const result = await client.query(
+                `
+                UPDATE course_reviews cr
+
+                SET
+                    deleted_at = NOW(),
+                    deleted_by = $4
+
+                WHERE cr.course_id = $1
+
+                  AND ${engagementVisibility("cr")}
+
+                  AND cr.user_id = $4
+
+                  AND cr.deleted_at IS NULL
+
+                RETURNING cr.review_id
+                `,
+                [
+                    ...engagementScope(ctx),
+                    ctx.userId
+                ]
+            );
+
+            // Validate review existence
+
+            if (!result.rowCount) {
+
+                throw engagementError(
+                    404,
+                    "Review not found"
+                );
+            }
+
+            return {
+
+                body: {
+
+                    message: "Rating and review deleted successfully"
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// 5. GET COURSE RATING SUMMARY
+// GET /api/courses/:courseId/ratings/summary
+// ============================================================
+
+export async function getCourseRatingSummary(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            // Calculate average rating, total ratings,
+            // total written reviews and rating distribution
+
+            const result = await client.query(
+                `
+                SELECT
+
+                    ROUND(
+                        AVG(cr.rating),
+                        1
+                    ) AS average_rating,
+
+                    COUNT(*)::int AS total_ratings,
+
+                    COUNT(*) FILTER (
+                        WHERE cr.review_text IS NOT NULL
+                    )::int AS total_reviews,
+
+                    COUNT(*) FILTER (
+                        WHERE cr.rating = 1
+                    )::int AS rating_1,
+
+                    COUNT(*) FILTER (
+                        WHERE cr.rating = 2
+                    )::int AS rating_2,
+
+                    COUNT(*) FILTER (
+                        WHERE cr.rating = 3
+                    )::int AS rating_3,
+
+                    COUNT(*) FILTER (
+                        WHERE cr.rating = 4
+                    )::int AS rating_4,
+
+                    COUNT(*) FILTER (
+                        WHERE cr.rating = 5
+                    )::int AS rating_5
+
+                FROM course_reviews cr
+
+                WHERE cr.course_id = $1
+
+                  AND ${engagementVisibility("cr")}
+
+                  AND cr.deleted_at IS NULL
+                `,
+                engagementScope(ctx)
+            );
+
+            const r = result.rows[0];
+
+            return {
+
+                body: {
+
+                    message: "Rating summary fetched successfully",
+
+                    data: {
+
+                        course_id: ctx.courseId,
+
+                        average_rating:
+                            r.average_rating === null
+                                ? null
+                                : Number(r.average_rating),
+
+                        total_ratings: r.total_ratings,
+
+                        total_reviews: r.total_reviews,
+
+                        rating_distribution: {
+
+                            "1": r.rating_1,
+
+                            "2": r.rating_2,
+
+                            "3": r.rating_3,
+
+                            "4": r.rating_4,
+
+                            "5": r.rating_5
+                        }
+                    }
+                }
+            };
+        }
+    );
+}
+
+
+// ============================================================
+// 6. ADMIN COURSE REVIEW MODERATION
+// DELETE /api/courses/:courseId/reviews/:reviewId
+// ============================================================
+
+export async function moderateCourseReview(req, res) {
+
+    return runCourseEngagement(
+        req,
+        res,
+        async (client, ctx) => {
+
+            // Only authorized administrators can moderate reviews
+
+            if (!ctx.canModerate) {
+
+                throw engagementError(
+                    403,
+                    "Moderator access required"
+                );
+            }
+
+            // Validate review ID
+
+            const reviewId = engagementId(
+                req.params.reviewId,
+                "review ID"
+            );
+
+            // Soft-delete review within authorized scope
+
+            const result = await client.query(
+                `
+                UPDATE course_reviews cr
+
+                SET
+                    deleted_at = NOW(),
+                    deleted_by = $5
+
+                WHERE cr.course_id = $1
+
+                  AND ${engagementVisibility("cr")}
+
+                  AND cr.review_id = $4
+
+                  AND cr.deleted_at IS NULL
+
+                RETURNING cr.review_id
+                `,
+                [
+                    ...engagementScope(ctx),
+                    reviewId,
+                    ctx.userId
+                ]
+            );
+
+            // Validate review existence
+
+            if (!result.rowCount) {
+
+                throw engagementError(
+                    404,
+                    "Review not found"
+                );
+            }
+
+            return {
+
+                body: {
+
+                    message: "Review removed successfully"
+                }
+            };
+        }
+    );
 }
