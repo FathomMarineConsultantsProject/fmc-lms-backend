@@ -821,19 +821,11 @@ async function canReviewCourse(client, ctx) {
     const result = await client.query(
         `
         SELECT EXISTS (
-
             SELECT 1
-
             FROM course_enrollments ce
-
             WHERE ce.course_id = $1
-
               AND ce.user_id = $2
-
               AND ce.completion_status = 'completed'
-
-              AND (${genuineEnrollment()})
-
         ) AS eligible
         `,
         [
