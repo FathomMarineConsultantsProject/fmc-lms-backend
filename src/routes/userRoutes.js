@@ -17,6 +17,7 @@ import {
   bulkUpdateUserShip,
   bulkUpdateUserDates,
   bulkUpdateUserEmails,
+  getMyProfile,
 } from "../controller/usersController.js";
 
 export const router = Router();
@@ -45,7 +46,11 @@ router.use(requireAuth);
  *       200: { description: OK }
  */
 router.get("/", getAllUsers);
-
+router.get(
+  "/me/profile",
+  requireAuth,
+  getMyProfile
+);
 /**
  * @openapi
  * /users/{id}:
@@ -167,3 +172,4 @@ router.patch(
   requireAuth,
   bulkUpdateUserEmails
 );
+

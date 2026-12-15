@@ -3716,3 +3716,192 @@ export const bulkUpdateUserEmails = async (req, res) => {
     }
   }
 };
+
+
+export const getMyProfile = async (req, res) => {
+  try {
+    const userId = Number(req.user?.user_id);
+
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    // =====================================================
+    // FETCH USER PROFILE AND LEARNING SUMMARY
+    // =====================================================
+
+    const { rows } = await db.query(
+      `
+      SELECT
+        -- PERSONAL INFORMATION
+
+        u.user_id,
+        u.full_name,
+        u.username,
+        u.email,
+        u.nationality,
+
+        COALESCE(
+          to_jsonb(u)->>'mobile_number',
+          to_jsonb(u)->>'phone_number',
+          to_jsonb(u)->>'phone'
+        ) AS mobile_number,
+
+        to_jsonb(u)->>'profile_picture'
+          AS profile_picture,
+
+        -- PROFESSIONAL INFORMATION
+
+        u.seafarer_id,
+        u.rank,
+        u.role_id,
+        u.status,
+
+        to_jsonb(u)->>'department'
+          AS department,
+
+        c.company_name,
+        s.ship_name,
+
+        COALESCE(
+          to_jsonb(s)->>'ship_type',
+          to_jsonb(s)->>'type'
+        ) AS ship_type,
+
+        CASE u.role_id
+          WHEN 1 THEN 'Super Admin'
+          WHEN 2 THEN 'Admin'
+          WHEN 3 THEN 'Sub-admin'
+          WHEN 4 THEN 'Crew'
+          ELSE 'Unknown'
+        END AS role_name,
+
+        -- COMPLETED COURSES
+
+        (
+          SELECT COUNT(DISTINCT ce.course_id)::int
+          FROM course_enrollments ce
+          WHERE ce.user_id = u.user_id
+            AND ce.completion_status = 'completed'
+        ) AS courses_completed,
+
+        -- COMPLETED E-MODULES
+
+        (
+          SELECT COUNT(DISTINCT sa.course_id)::int
+          FROM scorm_assignments sa
+          WHERE sa.user_id = u.user_id
+            AND sa.status = 'completed'
+        ) AS e_modules_completed,
+
+        -- CERTIFICATES EARNED
+
+        (
+          SELECT COUNT(*)::int
+          FROM certificates cert
+          WHERE cert.user_id = u.user_id
+            AND LOWER(COALESCE(cert.status, '')) <> 'revoked'
+        ) AS certificates_earned,
+
+        -- SEA MILES
+
+        (
+          SELECT COALESCE(SUM(sl.amount), 0)::float8
+          FROM seamiles_ledger sl
+          WHERE sl.user_id = u.user_id
+        ) AS sea_miles
+
+      FROM users u
+
+      LEFT JOIN company c
+        ON c.company_id = u.company_id
+
+      LEFT JOIN ships s
+        ON s.ship_id = u.ship_id
+        AND s.company_id = u.company_id
+
+      WHERE u.user_id = $1
+
+      LIMIT 1
+      `,
+      [userId]
+    );
+
+    // =====================================================
+    // VALIDATE USER
+    // =====================================================
+
+    if (!rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+
+    const user = rows[0];
+
+    // =====================================================
+    // FORMAT RESPONSE
+    // =====================================================
+
+    const profile = {
+      personal_information: {
+        user_id: user.user_id,
+        full_name: user.full_name,
+        username: user.username,
+        email: user.email,
+        mobile_number: user.mobile_number,
+        nationality: user.nationality,
+        profile_picture: user.profile_picture,
+      },
+
+      professional_information: {
+        seafarer_id: user.seafarer_id,
+        company_name: user.company_name,
+        ship_name: user.ship_name,
+        ship_type: user.ship_type,
+        rank: user.rank,
+        department: user.department,
+        role_id: user.role_id,
+        role_name: user.role_name,
+        status: user.status,
+      },
+
+      learning_summary: {
+        courses_completed: Number(
+          user.courses_completed || 0
+        ),
+        e_modules_completed: Number(
+          user.e_modules_completed || 0
+        ),
+        certificates_earned: Number(
+          user.certificates_earned || 0
+        ),
+        sea_miles: Number(user.sea_miles || 0),
+      },
+    };
+
+    // =====================================================
+    // SUCCESS RESPONSE
+    // =====================================================
+
+    res.set("Cache-Control", "private, no-store");
+
+    return res.status(200).json({
+      success: true,
+      message: "User profile fetched successfully",
+      data: profile,
+    });
+
+  } catch (error) {
+    console.error("getMyProfile error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch user profile",
+    });
+  }
+};
