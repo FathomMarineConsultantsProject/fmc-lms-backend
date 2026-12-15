@@ -3730,7 +3730,7 @@ export const getMyProfile = async (req, res) => {
     }
 
     // =====================================================
-    // FETCH USER PROFILE AND LEARNING SUMMARY
+    // FETCH USER PROFILE
     // =====================================================
 
     const { rows } = await db.query(
@@ -3744,15 +3744,6 @@ export const getMyProfile = async (req, res) => {
         u.email,
         u.nationality,
 
-        COALESCE(
-          to_jsonb(u)->>'mobile_number',
-          to_jsonb(u)->>'phone_number',
-          to_jsonb(u)->>'phone'
-        ) AS mobile_number,
-
-        to_jsonb(u)->>'profile_picture'
-          AS profile_picture,
-
         -- PROFESSIONAL INFORMATION
 
         u.seafarer_id,
@@ -3760,16 +3751,9 @@ export const getMyProfile = async (req, res) => {
         u.role_id,
         u.status,
 
-        to_jsonb(u)->>'department'
-          AS department,
-
         c.company_name,
         s.ship_name,
-
-        COALESCE(
-          to_jsonb(s)->>'ship_type',
-          to_jsonb(s)->>'type'
-        ) AS ship_type,
+        s.ship_type,
 
         CASE u.role_id
           WHEN 1 THEN 'Super Admin'
@@ -3806,10 +3790,10 @@ export const getMyProfile = async (req, res) => {
             AND LOWER(COALESCE(cert.status, '')) <> 'revoked'
         ) AS certificates_earned,
 
-        -- SEA MILES
+        -- TOTAL SEA MILES
 
         (
-          SELECT COALESCE(SUM(sl.amount), 0)::float8
+          SELECT COALESCE(SUM(sl.seamiles), 0)::float8
           FROM seamiles_ledger sl
           WHERE sl.user_id = u.user_id
         ) AS sea_miles
@@ -3844,7 +3828,7 @@ export const getMyProfile = async (req, res) => {
     const user = rows[0];
 
     // =====================================================
-    // FORMAT RESPONSE
+    // FORMAT PROFILE RESPONSE
     // =====================================================
 
     const profile = {
@@ -3853,9 +3837,7 @@ export const getMyProfile = async (req, res) => {
         full_name: user.full_name,
         username: user.username,
         email: user.email,
-        mobile_number: user.mobile_number,
         nationality: user.nationality,
-        profile_picture: user.profile_picture,
       },
 
       professional_information: {
@@ -3864,23 +3846,16 @@ export const getMyProfile = async (req, res) => {
         ship_name: user.ship_name,
         ship_type: user.ship_type,
         rank: user.rank,
-        department: user.department,
         role_id: user.role_id,
         role_name: user.role_name,
         status: user.status,
       },
 
       learning_summary: {
-        courses_completed: Number(
-          user.courses_completed || 0
-        ),
-        e_modules_completed: Number(
-          user.e_modules_completed || 0
-        ),
-        certificates_earned: Number(
-          user.certificates_earned || 0
-        ),
-        sea_miles: Number(user.sea_miles || 0),
+        courses_completed: user.courses_completed,
+        e_modules_completed: user.e_modules_completed,
+        certificates_earned: user.certificates_earned,
+        sea_miles: user.sea_miles,
       },
     };
 
