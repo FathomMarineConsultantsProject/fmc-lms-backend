@@ -36,7 +36,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const FMI_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function fmiError(status, message) {
+export function fmiError(status, message) {
   return Object.assign(new Error(message), { status });
 }
 
@@ -86,7 +86,7 @@ function fmiDate(raw, name) {
 // ROLE SCOPE AND FILTERS
 // ============================================================
 
-function fmiScope(req) {
+export function fmiScope(req) {
   const role = Number(req.user?.role_id);
 
   if (![1, 2].includes(role)) {
@@ -209,7 +209,7 @@ function fmiScope(req) {
 // ERROR HANDLER
 // ============================================================
 
-function fmiSendError(res, error, functionName) {
+export function fmiSendError(res, error, functionName) {
   if (
     error.status >= 400 &&
     error.status < 500
@@ -259,7 +259,7 @@ function fmiMatrixTotalSql(alias, suffix) {
   ).join(" + ");
 }
 
-function fmiMatrixDomainValuesSql(alias = "m") {
+export function fmiMatrixDomainValuesSql(alias = "m") {
   return FMI_MATRIX_DOMAINS.map(([title, key]) =>
     `('${title}', COALESCE(${alias}.${key}_total_assigned, 0), ` +
     `COALESCE(${alias}.${key}_total_completed, 0))`
@@ -317,7 +317,7 @@ function fmiCertificateStatusSql(alias = "cert") {
 // courses, attempts and certificates.
 // ============================================================
 
-const fmiCombinedCte = `
+export const fmiCombinedCte = `
 WITH
 fmi_filter AS (
   SELECT
@@ -773,7 +773,7 @@ fmi_per_crew AS (
 // COMMON KPI AGGREGATION
 // ============================================================
 
-function fmiRollupSql(alias = "p") {
+export function fmiRollupSql(alias = "p") {
   return `
     COUNT(${alias}.user_id)::int AS crew_count,
 

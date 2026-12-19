@@ -34,6 +34,7 @@ import {
     router as scormRoutes
 } from "./routes/scormRoutes.js";
 import { router as analyticsRoutes } from "./routes/analyticsRoutes.js";
+import { router as analyticsLiveRoutes } from "./routes/analyticsLiveRoutes.js";
 
 const app = express();
 
@@ -134,6 +135,7 @@ app.use("/api/subscriptions", subscriptionRoutes);
 app.use("/api/scorm", scormRoutes);
 
 app.use("/api/analytics", analyticsRoutes);
+app.use("/api/analytics-live", analyticsLiveRoutes);
 
 /**
  * Unity course progress APIs
