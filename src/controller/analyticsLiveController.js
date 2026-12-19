@@ -761,8 +761,8 @@ async function rankMatrix(scope) {
         status: statusOf(overall),
       };
     })
-    .sort((a, b) => b.crew - a.crew)
-    .slice(0, 12);
+    .sort((a, b) => b.crew - a.crew);
+    
   return {
     rows: list,
     pillars: PILLARS,
