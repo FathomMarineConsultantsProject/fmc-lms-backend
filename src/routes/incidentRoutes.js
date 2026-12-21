@@ -61,7 +61,6 @@ router.post('/:incident_id/generate-dashboard', generateDashboard);
 router.get(
     "/:id/training",
     requireAuth,
-    allowRoles(1, 2, 3, 4),
     getIncidentTraining
 );
 
@@ -69,6 +68,5 @@ router.get(
 router.get(
     "/:id/training/prefill",
     requireAuth,
-    allowRoles(1, 2),
     getIncidentTrainingPrefill
 );
