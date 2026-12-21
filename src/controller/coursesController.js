@@ -887,15 +887,6 @@ export async function createCourse(req, res) {
 
     const authUserId = getAuthUserId(req);
 
-    // Incident-based training must be standalone training.
-    if (
-      incidentId !== null &&
-      payload.content_mode !== "single_training"
-    ) {
-      return res.status(400).json({
-        message: "Incident-based training must use single_training content mode",
-      });
-    }
 
     // =====================================================
     // 3. Start database transaction

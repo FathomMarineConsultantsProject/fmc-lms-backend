@@ -2170,7 +2170,6 @@ export const getIncidentTraining = async (req, res) => {
                 (
                     c.company_id
                         IS NOT DISTINCT FROM itm.company_id
-                    AND c.content_mode = 'single_training'
                     AND c.ship_id IS NULL
                 ) AS valid_mapping
 
@@ -2455,7 +2454,7 @@ export const getIncidentTrainingPrefill = async (req, res) => {
 
             predefined_course_title: null,
 
-            content_mode: "single_training",
+            content_mode: "course",
 
             status: "draft",
 
