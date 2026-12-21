@@ -838,10 +838,45 @@ async function canReviewCourse(client, ctx) {
 }
 //=====================================================================
 export async function createCourse(req, res) {
-  const client = await db.connect();
+  let client;
+  let transactionStarted = false;
+  let incidentId = null;
 
   try {
-    const { errors, payload } = validateCoursePayload(req.body, false);
+    // =====================================================
+    // 1. Extract optional incident ID
+    // =====================================================
+
+    const {
+      incident_id,
+      ...coursePayload
+    } = req.body ?? {};
+
+    incidentId = incident_id ?? null;
+
+    // Validate incident UUID if provided.
+    if (
+      incidentId !== null &&
+      (
+        typeof incidentId !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          incidentId
+        )
+      )
+    ) {
+      return res.status(400).json({
+        message: "Invalid incident ID",
+      });
+    }
+
+    // =====================================================
+    // 2. Existing course payload validation
+    // =====================================================
+
+    const { errors, payload } = validateCoursePayload(
+      coursePayload,
+      false
+    );
 
     if (errors.length) {
       return res.status(400).json({
@@ -851,48 +886,289 @@ export async function createCourse(req, res) {
     }
 
     const authUserId = getAuthUserId(req);
-    const scope = getCreateScope(req);
+
+    // Incident-based training must be standalone training.
+    if (
+      incidentId !== null &&
+      payload.content_mode !== "single_training"
+    ) {
+      return res.status(400).json({
+        message: "Incident-based training must use single_training content mode",
+      });
+    }
+
+    // =====================================================
+    // 3. Start database transaction
+    // =====================================================
+
+    client = await db.connect();
 
     await client.query("BEGIN");
 
-    const prefixSource = payload.predefined_course_title || payload.title;
-    const certificatePrefix = generateCertificatePrefix(prefixSource);
+    transactionStarted = true;
+
+    let scope;
+
+    let incidentTrainingMapping = null;
+
+    // =====================================================
+    // 4. Incident-based training validation
+    // =====================================================
+
+    if (incidentId !== null) {
+      // Retrieve authenticated user's current information.
+      const userResult = await client.query(
+        `
+        SELECT
+          user_id,
+          role_id,
+          company_id
+        FROM public.users
+        WHERE user_id = $1
+        `,
+        [authUserId]
+      );
+
+      if (!userResult.rows.length) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(401).json({
+          message: "Authenticated user not found",
+        });
+      }
+
+      const user = userResult.rows[0];
+
+      const roleId = Number(user.role_id);
+
+      const isSuperadmin = roleId === 1;
+
+      const isAdmin = roleId === 2;
+
+      // Only Superadmin and Admin can create
+      // incident-based training.
+      if (!isSuperadmin && !isAdmin) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(403).json({
+          message: "Only Superadmin and Admin can create incident-based training",
+        });
+      }
+
+      // Admin must be associated with a company.
+      if (isAdmin && !user.company_id) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(403).json({
+          message: "User is not associated with a company",
+        });
+      }
+
+      // ===================================================
+      // 4.1. Determine incident training ownership
+      // ===================================================
+
+      scope = {
+        company_id: isSuperadmin
+          ? null
+          : user.company_id,
+
+        // Incident training is global or company-wide.
+        // It is not restricted to a single ship.
+        ship_id: null,
+      };
+
+      // ===================================================
+      // 4.2. Retrieve incident
+      // ===================================================
+
+      const incidentResult = await client.query(
+        `
+        SELECT
+          ir.incident_id,
+          ir.title,
+          ir.company_id,
+          ir.ship_id,
+          ir.visible_to_ship_only,
+
+          EXISTS (
+            SELECT 1
+            FROM public.users u
+            WHERE u.user_id = ir.reported_by_user_id
+              AND u.role_id = 1
+          ) AS created_by_superadmin
+
+        FROM public.incident_reports ir
+
+        WHERE ir.incident_id = $1
+          AND ir.is_deleted IS NOT TRUE
+
+        FOR SHARE OF ir
+        `,
+        [incidentId]
+      );
+
+      if (!incidentResult.rows.length) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(404).json({
+          message: "Incident not found",
+        });
+      }
+
+      const incident = incidentResult.rows[0];
+
+      // ===================================================
+      // 4.3. Validate incident access
+      // ===================================================
+
+      const belongsToCompany =
+        user.company_id !== null &&
+        incident.company_id !== null &&
+        String(user.company_id) ===
+          String(incident.company_id);
+
+      const createdBySuperadmin =
+        incident.created_by_superadmin === true;
+
+      const canAccessIncident =
+        isSuperadmin ||
+        belongsToCompany ||
+        createdBySuperadmin;
+
+      if (!canAccessIncident) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(403).json({
+          message: "You do not have access to this incident",
+        });
+      }
+
+      // ===================================================
+      // 4.4. Check existing training for the same scope
+      // ===================================================
+
+      const existingTrainingResult = await client.query(
+        `
+        SELECT
+          itm.mapping_id,
+          itm.course_id,
+          itm.company_id,
+          c.title,
+          c.status,
+          c.deleted_at
+
+        FROM public.incident_training_mapping itm
+
+        INNER JOIN public.courses c
+          ON c.id = itm.course_id
+
+        WHERE itm.incident_id = $1
+          AND itm.company_id
+              IS NOT DISTINCT FROM $2::uuid
+
+        LIMIT 1
+        `,
+        [
+          incidentId,
+          scope.company_id,
+        ]
+      );
+
+      if (existingTrainingResult.rows.length > 0) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(409).json({
+          message: isSuperadmin
+            ? "Global training already exists for this incident"
+            : "Company training already exists for this incident",
+
+          existing_training:
+            existingTrainingResult.rows[0],
+        });
+      }
+
+    } else {
+      // ===================================================
+      // 5. Normal course creation
+      // ===================================================
+
+      // Preserve existing ownership and scope behaviour
+      // for normal courses and standalone training.
+      scope = getCreateScope(req);
+    }
+
+    // =====================================================
+    // 6. Generate certificate prefix
+    // =====================================================
+
+    const prefixSource =
+      payload.predefined_course_title || payload.title;
+
+    const certificatePrefix =
+      generateCertificatePrefix(prefixSource);
+
+    // =====================================================
+    // 7. Create course
+    // =====================================================
 
     const courseInsert = await client.query(
       `
-INSERT INTO courses (
-  title,
-  description,
-  department,
-  predefined_course_title,
-  status,
-  content_mode,
-  certificate_prefix,
-  company_id,
-  ship_id,
-  created_by,
-  updated_by,
-  ranks,
-  ship_types
-)
-VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8, $9, $9, $10, $11)
-RETURNING
-  id,
-  title,
-  description,
-  department,
-  predefined_course_title,
-  status,
-  content_mode,
-  certificate_prefix,
-  company_id,
-  ship_id,
-  created_by,
-  updated_by,
-  created_at,
-  updated_at,
-  deleted_at
-`,
+      INSERT INTO courses (
+        title,
+        description,
+        department,
+        predefined_course_title,
+        status,
+        content_mode,
+        certificate_prefix,
+        company_id,
+        ship_id,
+        created_by,
+        updated_by,
+        ranks,
+        ship_types
+      )
+
+      VALUES (
+        $1,
+        $2,
+        $3,
+        $4,
+        'draft',
+        $5,
+        $6,
+        $7,
+        $8,
+        $9,
+        $9,
+        $10,
+        $11
+      )
+
+      RETURNING
+        id,
+        title,
+        description,
+        department,
+        predefined_course_title,
+        status,
+        content_mode,
+        certificate_prefix,
+        company_id,
+        ship_id,
+        created_by,
+        updated_by,
+        created_at,
+        updated_at,
+        deleted_at
+      `,
       [
         payload.title,
         payload.description,
@@ -904,50 +1180,97 @@ RETURNING
         scope.ship_id,
         authUserId,
         payload.ranks,
-        payload.ship_types
+        payload.ship_types,
       ]
     );
 
     const course = courseInsert.rows[0];
 
+    // =====================================================
+    // 8. Create incident-to-training mapping
+    // =====================================================
+
+    if (incidentId !== null) {
+      const mappingInsert = await client.query(
+        `
+        INSERT INTO public.incident_training_mapping (
+          incident_id,
+          course_id,
+          company_id,
+          created_by
+        )
+
+        VALUES (
+          $1,
+          $2,
+          $3,
+          $4
+        )
+
+        RETURNING
+          mapping_id,
+          incident_id,
+          course_id,
+          company_id,
+          created_by,
+          created_at,
+          updated_at
+        `,
+        [
+          incidentId,
+          course.id,
+          course.company_id,
+          authUserId,
+        ]
+      );
+
+      incidentTrainingMapping = mappingInsert.rows[0];
+    }
+
+    // =====================================================
+    // 9. Create certificate issue
+    // =====================================================
+
     const certificateIssueInsert = await client.query(
       `
-  INSERT INTO certificate_issues (
-    source_type,
-    course_id,
-    assessment_id,
-    certificate_name,
-    certificate_description,
-    notes,
-    issuing_authority,
-    issue_date,
-    expiry_date,
-    issued_by_user_id,
-    issued_by_name_snapshot,
-    company_id,
-    ship_id,
-    created_at,
-    updated_at
-  )
-  VALUES (
-  'course',
-  $1,
-  NULL,
-  $2,
-  $3,
-  NULL,
-  'Fathom Marine Consultants',
-  NOW(),
-  $4,
-  $5,
-  NULL,
-  $6,
-  $7,
-  NOW(),
-  NOW()
-    )
-  RETURNING *
-  `,
+      INSERT INTO certificate_issues (
+        source_type,
+        course_id,
+        assessment_id,
+        certificate_name,
+        certificate_description,
+        notes,
+        issuing_authority,
+        issue_date,
+        expiry_date,
+        issued_by_user_id,
+        issued_by_name_snapshot,
+        company_id,
+        ship_id,
+        created_at,
+        updated_at
+      )
+
+      VALUES (
+        'course',
+        $1,
+        NULL,
+        $2,
+        $3,
+        NULL,
+        'Fathom Marine Consultants',
+        NOW(),
+        $4,
+        $5,
+        NULL,
+        $6,
+        $7,
+        NOW(),
+        NOW()
+      )
+
+      RETURNING *
+      `,
       [
         course.id,
         course.title,
@@ -959,6 +1282,10 @@ RETURNING
       ]
     );
 
+    // =====================================================
+    // 10. Create course contents
+    // =====================================================
+
     const insertedContents = [];
 
     for (let i = 0; i < payload.contents.length; i++) {
@@ -966,25 +1293,34 @@ RETURNING
 
       const contentInsert = await client.query(
         `
-          INSERT INTO course_contents (
-            course_id,
-            content_title,
-            content_description,
-            content_type,
-            youtube_url,
-            sort_order
-          )
-          VALUES ($1, $2, $3, $4, $5, $6)
-          RETURNING
-            id,
-            course_id,
-            content_title,
-            content_description,
-            content_type,
-            youtube_url,
-            sort_order,
-            created_at,
-            updated_at
+        INSERT INTO course_contents (
+          course_id,
+          content_title,
+          content_description,
+          content_type,
+          youtube_url,
+          sort_order
+        )
+
+        VALUES (
+          $1,
+          $2,
+          $3,
+          $4,
+          $5,
+          $6
+        )
+
+        RETURNING
+          id,
+          course_id,
+          content_title,
+          content_description,
+          content_type,
+          youtube_url,
+          sort_order,
+          created_at,
+          updated_at
         `,
         [
           course.id,
@@ -999,25 +1335,80 @@ RETURNING
       insertedContents.push(contentInsert.rows[0]);
     }
 
+    // =====================================================
+    // 11. Commit transaction
+    // =====================================================
+
     await client.query("COMMIT");
 
+    transactionStarted = false;
+
+    // =====================================================
+    // 12. Return response
+    // =====================================================
+
     return res.status(201).json({
-      message: "Course created successfully",
+      message: incidentId !== null
+        ? "Incident training created successfully"
+        : "Course created successfully",
+
       course: {
         ...course,
         contents: insertedContents,
       },
-      certificate_issue: certificateIssueInsert.rows[0],
+
+      certificate_issue:
+        certificateIssueInsert.rows[0],
+
+      ...(incidentId !== null && {
+        incident_training_mapping:
+          incidentTrainingMapping,
+      }),
     });
+
   } catch (error) {
-    await client.query("ROLLBACK");
+
+    // Roll back course, mapping, certificate and contents
+    // if any database operation fails.
+    if (client && transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error(
+          "createCourse rollback error:",
+          rollbackError
+        );
+      }
+    }
+
     console.error("createCourse error:", error);
+
+    // =====================================================
+    // Handle duplicate incident training
+    // =====================================================
+
+    if (
+      error.code === "23505" &&
+      [
+        "uq_itm_incident_company",
+        "uq_itm_incident_global",
+      ].includes(error.constraint)
+    ) {
+      return res.status(409).json({
+        message: "Training already exists for this incident and scope",
+      });
+    }
+
     return res.status(500).json({
-      message: "Failed to create course",
-      error: error.message,
+      message: incidentId !== null
+        ? "Failed to create incident training"
+        : "Failed to create course",
     });
+
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 }
 
@@ -1349,12 +1740,27 @@ export async function updateCourse(req, res) {
 }
 
 export async function deleteCourse(req, res) {
-  try {
-    const courseId = Number(req.params.id);
+  let client;
+  let transactionStarted = false;
 
-    if (!courseId || Number.isNaN(courseId)) {
-      return res.status(400).json({ message: "Invalid course id" });
+  try {
+    const courseId = req.params.id;
+
+    if (!/^[1-9]\d*$/.test(String(courseId))) {
+      return res.status(400).json({
+        message: "Invalid course id",
+      });
     }
+
+    client = await db.connect();
+
+    await client.query("BEGIN");
+
+    transactionStarted = true;
+
+    // =====================================================
+    // 1. Soft delete course using existing scope validation
+    // =====================================================
 
     const params = [courseId];
 
@@ -1371,23 +1777,68 @@ export async function deleteCourse(req, res) {
       RETURNING c.id
     `;
 
-    const result = await db.query(query, params);
+    const result = await client.query(
+      query,
+      params
+    );
 
     if (!result.rowCount) {
+      await client.query("ROLLBACK");
+
+      transactionStarted = false;
+
       return res.status(404).json({
         message: "Course not found or already deleted",
       });
     }
 
+    // =====================================================
+    // 2. Remove incident-to-training mapping, if available
+    // =====================================================
+
+    await client.query(
+      `
+      DELETE FROM public.incident_training_mapping
+      WHERE course_id = $1
+      `,
+      [courseId]
+    );
+
+    // =====================================================
+    // 3. Commit transaction
+    // =====================================================
+
+    await client.query("COMMIT");
+
+    transactionStarted = false;
+
     return res.json({
       message: "Course deleted successfully",
     });
+
   } catch (error) {
+
+    if (client && transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error(
+          "deleteCourse rollback error:",
+          rollbackError
+        );
+      }
+    }
+
     console.error("deleteCourse error:", error);
+
     return res.status(500).json({
       message: "Failed to delete course",
-      error: error.message,
     });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
   }
 }
 

@@ -10,6 +10,54 @@ const ROLE_CREW = 4;
 
 const isUuid = (v) => validator.isUUID(v + "");
 
+const getIncidentForTraining = async (incidentId, user) => {
+    const { rows } = await db.query(
+        `
+        SELECT
+            ir.*,
+
+            EXISTS (
+                SELECT 1
+                FROM public.users u
+                WHERE u.user_id = ir.reported_by_user_id
+                  AND u.role_id = $2
+            ) AS created_by_superadmin,
+
+            ird.department,
+            ird.direct_cause,
+            ird.contributing_conditions,
+            ird.immediate_correction,
+            ird.capa_actions
+
+        FROM public.incident_reports ir
+
+        LEFT JOIN public.incident_report_details ird
+            ON ird.incident_id = ir.incident_id
+
+        WHERE ir.incident_id = $1
+          AND ir.is_deleted IS NOT TRUE
+        `,
+        [incidentId, ROLE_SUPERADMIN]
+    );
+
+    if (!rows.length) {
+        return {
+            error: "Incident not found",
+            status: 404,
+        };
+    }
+
+    const incident = rows[0];
+
+    if (!canAccessIncident(user, incident)) {
+        return {
+            error: "Forbidden: You do not have access to this incident",
+            status: 403,
+        };
+    }
+
+    return { incident };
+};
 
 const buildIncidentListQuery = (user) => {
   const roleId = Number(user.role_id);
@@ -1813,3 +1861,444 @@ export const generateDashboard = async (req, res) => {
 
   }
 }
+
+
+export const getIncidentTraining = async (req, res) => {
+    const incidentId = req.params.id;
+
+    const user = req.user;
+    const roleId = Number(user?.role_id);
+    const companyId = user?.company_id || null;
+
+    if (
+        !user?.user_id ||
+        ![
+            ROLE_SUPERADMIN,
+            ROLE_ADMIN,
+            ROLE_SUBADMIN,
+            ROLE_CREW,
+        ].includes(roleId)
+    ) {
+        return res.status(401).json({
+            error: "Invalid authenticated user",
+        });
+    }
+
+    if (!isUuid(incidentId)) {
+        return res.status(400).json({
+            error: "incident_id must be a UUID",
+        });
+    }
+
+    try {
+        // Validate incident and access permissions.
+        const incidentResult = await getIncidentForTraining(
+            incidentId,
+            user
+        );
+
+        if (incidentResult.error) {
+            return res.status(incidentResult.status).json({
+                error: incidentResult.error,
+            });
+        }
+
+        const isSuperadmin = roleId === ROLE_SUPERADMIN;
+        const isAdmin = roleId === ROLE_ADMIN;
+
+        // Retrieve global and current company training.
+        const { rows } = await db.query(
+            `
+            SELECT
+                itm.mapping_id,
+                itm.incident_id,
+                itm.course_id,
+                itm.company_id,
+                itm.created_by,
+                itm.created_at,
+
+                c.title,
+                c.description,
+                c.department,
+                c.status,
+                c.content_mode,
+                c.deleted_at,
+
+                (
+                    c.company_id
+                        IS NOT DISTINCT FROM itm.company_id
+                    AND c.content_mode = 'single_training'
+                    AND c.ship_id IS NULL
+                ) AS valid_mapping
+
+            FROM public.incident_training_mapping itm
+
+            INNER JOIN public.courses c
+                ON c.id = itm.course_id
+
+            WHERE itm.incident_id = $1
+              AND (
+                  itm.company_id IS NULL
+                  OR itm.company_id = $2::uuid
+              )
+            `,
+            [
+                incidentId,
+                isSuperadmin ? null : companyId,
+            ]
+        );
+
+        // Identify global training.
+        const globalTraining =
+            rows.find(
+                (training) => training.company_id === null
+            ) || null;
+
+        // Identify company-specific training.
+        const companyTraining = isSuperadmin
+            ? null
+            : rows.find(
+                (training) =>
+                    training.company_id !== null &&
+                    String(training.company_id) ===
+                    String(companyId)
+            ) || null;
+
+        // Company-specific training takes priority.
+        const activeTraining = isSuperadmin
+            ? globalTraining
+            : companyTraining || globalTraining;
+
+        // Only published, non-deleted training can be started.
+        const isStartable = (training) =>
+            Boolean(
+                training &&
+                training.valid_mapping &&
+                training.status === "published" &&
+                !training.deleted_at
+            );
+
+        const canStartTraining =
+            isStartable(activeTraining);
+
+        // Training creation permissions.
+        const canCreateGlobalTraining =
+            isSuperadmin && !globalTraining;
+
+        const canCreateCompanyTraining =
+            isAdmin &&
+            !!companyId &&
+            !companyTraining;
+
+        // Identify editable training.
+        const editableTraining = isSuperadmin
+            ? globalTraining
+            : isAdmin
+                ? companyTraining
+                : null;
+
+        const canContinueEditing = Boolean(
+            editableTraining &&
+            editableTraining.valid_mapping &&
+            editableTraining.status === "draft" &&
+            !editableTraining.deleted_at
+        );
+
+        // Format training information without exposing
+        // unpublished training to unauthorized users.
+        const formatTraining = (training) => {
+            if (!training || !training.valid_mapping) {
+                return null;
+            }
+
+            const canManage =
+                isSuperadmin ||
+                (
+                    isAdmin &&
+                    training.company_id !== null &&
+                    String(training.company_id) ===
+                    String(companyId)
+                );
+
+            if (!canManage && !isStartable(training)) {
+                return null;
+            }
+
+            return {
+                mapping_id: training.mapping_id,
+                course_id: training.course_id,
+                title: training.title,
+                department: training.department,
+                company_id: training.company_id,
+                status: training.status,
+                scope: training.company_id
+                    ? "company"
+                    : "global",
+                is_deleted: Boolean(training.deleted_at),
+            };
+        };
+
+        return res.status(200).json({
+            success: true,
+
+            data: {
+                incident_id: incidentId,
+
+                global_training:
+                    formatTraining(globalTraining),
+
+                company_training:
+                    formatTraining(companyTraining),
+
+                active_training:
+                    formatTraining(activeTraining),
+
+                has_global_training:
+                    Boolean(globalTraining),
+
+                has_company_training:
+                    Boolean(companyTraining),
+
+                actions: {
+                    can_create_global_training:
+                        canCreateGlobalTraining,
+
+                    can_create_company_training:
+                        canCreateCompanyTraining,
+
+                    can_start_training:
+                        canStartTraining,
+
+                    can_continue_editing:
+                        canContinueEditing,
+                },
+            },
+        });
+
+    } catch (error) {
+        console.error(
+            "Error fetching incident training:",
+            error
+        );
+
+        return res.status(500).json({
+            error: "Failed to fetch incident training",
+        });
+    }
+};
+
+export const getIncidentTrainingPrefill = async (req, res) => {
+    const incidentId = req.params.id;
+
+    const user = req.user;
+    const roleId = Number(user?.role_id);
+
+    if (!user?.user_id) {
+        return res.status(401).json({
+            error: "Invalid authenticated user",
+        });
+    }
+
+    // Only Superadmin and Admin can create training.
+    if (![ROLE_SUPERADMIN, ROLE_ADMIN].includes(roleId)) {
+        return res.status(403).json({
+            error: "Only Superadmin and Admin can create incident training",
+        });
+    }
+
+    if (!isUuid(incidentId)) {
+        return res.status(400).json({
+            error: "incident_id must be a UUID",
+        });
+    }
+
+    const isSuperadmin = roleId === ROLE_SUPERADMIN;
+
+    // Superadmin creates global training.
+    // Admin creates company-specific training.
+    const companyId = isSuperadmin
+        ? null
+        : user.company_id;
+
+    if (!isSuperadmin && !companyId) {
+        return res.status(403).json({
+            error: "User is not associated with a company",
+        });
+    }
+
+    try {
+        // Validate incident and access permissions.
+        const incidentResult = await getIncidentForTraining(
+            incidentId,
+            user
+        );
+
+        if (incidentResult.error) {
+            return res.status(incidentResult.status).json({
+                error: incidentResult.error,
+            });
+        }
+
+        const incident = incidentResult.incident;
+
+        // Check whether training already exists
+        // for the applicable scope.
+        const { rows: existingTrainings } = await db.query(
+            `
+            SELECT
+                itm.mapping_id,
+                itm.course_id,
+                itm.company_id,
+                c.title,
+                c.status,
+                c.deleted_at
+
+            FROM public.incident_training_mapping itm
+
+            INNER JOIN public.courses c
+                ON c.id = itm.course_id
+
+            WHERE itm.incident_id = $1
+              AND itm.company_id
+                  IS NOT DISTINCT FROM $2::uuid
+
+            LIMIT 1
+            `,
+            [incidentId, companyId]
+        );
+
+        if (existingTrainings.length > 0) {
+            return res.status(409).json({
+                error: isSuperadmin
+                    ? "Global training already exists for this incident"
+                    : "Company training already exists for this incident",
+
+                existing_training: existingTrainings[0],
+            });
+        }
+
+        // Prevent automatically copying another company's
+        // or a restricted incident's details into training
+        // with a broader audience.
+        const isRestrictedIncident = Boolean(
+            incident.company_id ||
+            incident.ship_id ||
+            incident.visible_to_ship_only
+        );
+
+        const belongsToOtherCompany = Boolean(
+            incident.company_id &&
+            String(incident.company_id) !== String(companyId)
+        );
+
+        const requiresSanitization = isSuperadmin
+            ? isRestrictedIncident
+            : belongsToOtherCompany ||
+              Boolean(incident.visible_to_ship_only);
+
+        // Prepare training form data.
+        const prefill = {
+            incident_id: incident.incident_id,
+
+            title: requiresSanitization
+                ? "Incident-Based Safety Training"
+                : incident.title,
+
+            description: requiresSanitization
+                ? ""
+                : incident.description || "",
+
+            department: incident.department || "",
+
+            predefined_course_title: null,
+
+            content_mode: "single_training",
+
+            status: "draft",
+
+            company_id: companyId,
+
+            ship_id: null,
+
+            ranks: [],
+
+            ship_types: [],
+        };
+
+        // Additional incident information for the author.
+        // Keep this separate from published course content.
+        const incidentContext = {
+            incident_id: incident.incident_id,
+
+            reference_code: incident.reference_code,
+
+            title: incident.title,
+
+            description: incident.description,
+
+            incident_type: incident.incident_type,
+
+            severity: incident.severity,
+
+            priority: incident.priority,
+
+            department: incident.department,
+
+            root_cause: incident.root_cause,
+
+            corrective_action: incident.corrective_action,
+
+            preventive_action: incident.preventive_action,
+
+            immediate_action: incident.immediate_action,
+
+            lesson_learned: incident.lesson_learned,
+
+            direct_cause: incident.direct_cause,
+
+            contributing_conditions:
+                incident.contributing_conditions,
+
+            immediate_correction:
+                incident.immediate_correction,
+
+            capa_actions:
+                incident.capa_actions || [],
+
+            training_requested:
+                incident.training_requested || false,
+
+            training_request_type:
+                incident.training_request_type || [],
+        };
+
+        return res.status(200).json({
+            success: true,
+
+            data: {
+                incident_id: incidentId,
+
+                training_scope: isSuperadmin
+                    ? "global"
+                    : "company",
+
+                prefill,
+
+                incident_context: incidentContext,
+
+                requires_sanitization:
+                    requiresSanitization,
+            },
+        });
+
+    } catch (error) {
+        console.error(
+            "Error fetching incident training prefill:",
+            error
+        );
+
+        return res.status(500).json({
+            error: "Failed to fetch incident training prefill",
+        });
+    }
+};
