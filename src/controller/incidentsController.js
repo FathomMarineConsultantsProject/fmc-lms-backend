@@ -281,7 +281,6 @@ export const getAllIncidents = async (req, res) => {
       return Boolean(
         training &&
         training.valid_mapping &&
-        training.status === "published" &&
         !training.deleted_at
       );
     };
@@ -2216,7 +2215,6 @@ export const getIncidentTraining = async (req, res) => {
             Boolean(
                 training &&
                 training.valid_mapping &&
-                training.status === "published" &&
                 !training.deleted_at
             );
 
