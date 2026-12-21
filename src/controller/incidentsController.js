@@ -149,7 +149,7 @@ const canModifyIncident = (user, incident) => {
 export const getAllIncidents = async (req, res) => {
   try {
     const roleId = Number(req.user?.role_id);
-    const companyId = req.user?.company_id;
+    const companyId = req.user?.company_id || null;
 
     if (
       ![
@@ -164,36 +164,94 @@ export const getAllIncidents = async (req, res) => {
       });
     }
 
+    const isSuperadmin = roleId === ROLE_SUPERADMIN;
+    const isAdmin = roleId === ROLE_ADMIN;
+
+    // =====================================================
+    // 1. Retrieve incidents and applicable training mappings
+    // =====================================================
+
     let queryText = `
       SELECT
         ir.*,
+
         EXISTS (
           SELECT 1
           FROM users u
           WHERE u.user_id = ir.reported_by_user_id
             AND u.role_id = $1
         ) AS created_by_superadmin,
+
         CASE
           WHEN ird.incident_id IS NULL THEN NULL
           ELSE to_jsonb(ird)
-        END AS details
+        END AS details,
+
+        COALESCE(
+          linked_training.training_mappings,
+          '[]'::jsonb
+        ) AS training_mappings
+
       FROM incident_reports ir
+
       LEFT JOIN incident_report_details ird
         ON ird.incident_id = ir.incident_id
+
+      LEFT JOIN LATERAL (
+        SELECT
+          jsonb_agg(
+            jsonb_build_object(
+              'mapping_id', itm.mapping_id::text,
+              'course_id', itm.course_id::text,
+              'company_id', itm.company_id,
+              'title', c.title,
+              'department', c.department,
+              'status', c.status,
+              'content_mode', c.content_mode,
+              'deleted_at', c.deleted_at,
+              'valid_mapping', (
+                c.company_id
+                  IS NOT DISTINCT FROM itm.company_id
+                AND c.ship_id IS NULL
+              )
+            )
+          ) AS training_mappings
+
+        FROM public.incident_training_mapping itm
+
+        INNER JOIN public.courses c
+          ON c.id = itm.course_id
+
+        WHERE itm.incident_id = ir.incident_id
+
+          AND (
+            itm.company_id IS NULL
+            OR itm.company_id = $2::uuid
+          )
+
+      ) linked_training ON TRUE
+
       WHERE ir.is_deleted IS NOT TRUE
     `;
 
-    let queryValues = [ROLE_SUPERADMIN];
+    const queryValues = [
+      ROLE_SUPERADMIN,
+      isSuperadmin ? null : companyId,
+    ];
+
+    // =====================================================
+    // 2. Preserve existing incident visibility
+    // =====================================================
 
     // Superadmin sees all non-deleted incidents.
     // Other users see their company's incidents and
     // incidents created by a Superadmin.
-    if (roleId !== ROLE_SUPERADMIN) {
-      queryValues.push(companyId);
 
+    if (!isSuperadmin) {
       queryText += `
         AND (
-          ir.company_id = $2
+          ir.company_id = $2::uuid
+
           OR EXISTS (
             SELECT 1
             FROM users u
@@ -210,9 +268,194 @@ export const getAllIncidents = async (req, res) => {
         ir.created_at DESC
     `;
 
-    const { rows } = await db.query(queryText, queryValues);
+    const { rows } = await db.query(
+      queryText,
+      queryValues
+    );
 
-    return res.status(200).json(rows);
+    // =====================================================
+    // 3. Training helper functions
+    // =====================================================
+
+    const isTrainingStartable = (training) => {
+      return Boolean(
+        training &&
+        training.valid_mapping &&
+        training.status === "published" &&
+        !training.deleted_at
+      );
+    };
+
+    const isTrainingEditable = (training) => {
+      return Boolean(
+        training &&
+        training.valid_mapping &&
+        training.status === "draft" &&
+        !training.deleted_at
+      );
+    };
+
+    const formatTraining = (training) => {
+      if (!training || !training.valid_mapping) {
+        return null;
+      }
+
+      const canManage =
+        isSuperadmin ||
+        (
+          isAdmin &&
+          training.company_id !== null &&
+          String(training.company_id) ===
+            String(companyId)
+        );
+
+      // Do not expose unavailable training details
+      // to unauthorized users.
+      if (
+        !canManage &&
+        !isTrainingStartable(training)
+      ) {
+        return null;
+      }
+
+      return {
+        mapping_id: training.mapping_id,
+        course_id: training.course_id,
+        title: training.title,
+        department: training.department,
+        company_id: training.company_id,
+        status: training.status,
+        content_mode: training.content_mode,
+
+        scope: training.company_id
+          ? "company"
+          : "global",
+
+        is_deleted: Boolean(training.deleted_at),
+      };
+    };
+
+    // =====================================================
+    // 4. Prepare training status for every incident
+    // =====================================================
+
+    const incidents = rows.map((row) => {
+      const {
+        training_mappings,
+        ...incident
+      } = row;
+
+      const trainings = Array.isArray(training_mappings)
+        ? training_mappings
+        : [];
+
+      // ---------------------------------------------------
+      // Global training
+      // ---------------------------------------------------
+
+      const globalTraining =
+        trainings.find(
+          (training) => training.company_id === null
+        ) || null;
+
+      // ---------------------------------------------------
+      // Company-specific training
+      // ---------------------------------------------------
+
+      const companyTraining = isSuperadmin
+        ? null
+        : trainings.find(
+            (training) =>
+              training.company_id !== null &&
+              String(training.company_id) ===
+                String(companyId)
+          ) || null;
+
+      // ---------------------------------------------------
+      // Company training takes priority over global
+      // ---------------------------------------------------
+
+      const activeTraining = isSuperadmin
+        ? globalTraining
+        : companyTraining || globalTraining;
+
+      // ---------------------------------------------------
+      // Creation permissions
+      // ---------------------------------------------------
+
+      const canCreateGlobalTraining =
+        isSuperadmin && !globalTraining;
+
+      const canCreateCompanyTraining =
+        isAdmin &&
+        !!companyId &&
+        !companyTraining;
+
+      // ---------------------------------------------------
+      // Start training permission
+      // ---------------------------------------------------
+
+      const canStartTraining =
+        isTrainingStartable(activeTraining);
+
+      // ---------------------------------------------------
+      // Continue editing draft training
+      // ---------------------------------------------------
+
+      const editableTraining = isSuperadmin
+        ? globalTraining
+        : isAdmin
+          ? companyTraining
+          : null;
+
+      const canContinueEditing =
+        isTrainingEditable(editableTraining);
+
+      // ---------------------------------------------------
+      // Return incident with training status
+      // ---------------------------------------------------
+
+      return {
+        ...incident,
+
+        training_status: {
+          incident_id: incident.incident_id,
+
+          global_training:
+            formatTraining(globalTraining),
+
+          company_training:
+            formatTraining(companyTraining),
+
+          active_training:
+            formatTraining(activeTraining),
+
+          has_global_training:
+            Boolean(globalTraining),
+
+          has_company_training:
+            Boolean(companyTraining),
+
+          actions: {
+            can_create_global_training:
+              canCreateGlobalTraining,
+
+            can_create_company_training:
+              canCreateCompanyTraining,
+
+            can_start_training:
+              canStartTraining,
+
+            can_continue_editing:
+              canContinueEditing,
+          },
+        },
+      };
+    });
+
+    // Preserve existing array response.
+    return res.status(200).json(incidents);
+
   } catch (error) {
     console.error("Error getting incidents:", error);
 
