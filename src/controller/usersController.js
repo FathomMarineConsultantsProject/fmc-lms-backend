@@ -989,9 +989,9 @@ export const createUser = async (req, res) => {
       user,
       credentials: onboardNow
         ? {
-            username: generatedUsername,
-            password: generatedPassword,
-          }
+          username: generatedUsername,
+          password: generatedPassword,
+        }
         : null,
     });
   } catch (err) {
@@ -1020,9 +1020,18 @@ export const updateUser = async (req, res) => {
 
   try {
     const currentRes = await db.query(
-      `SELECT user_id, seafarer_id, status, username, password_hash, ship_id, company_id
-       FROM users
-       WHERE user_id = $1`,
+      `SELECT
+      user_id,
+      seafarer_id,
+      status,
+      username,
+      password_hash,
+      ship_id,
+      company_id,
+      embarkation_date,
+      disembarkation_date
+    FROM users
+    WHERE user_id = $1`,
       [id]
     );
     if (!currentRes.rows.length) return res.status(404).json({ error: "User not found" });
@@ -1132,18 +1141,37 @@ export const updateUser = async (req, res) => {
     if (!rowCount) return res.status(404).json({ error: "User not found" });
 
     // ✅ ship history auto update ONLY if ship changed
-    await handleShipHistoryChange({
-      user_id: id,
-      company_id,
-      old_ship_id,
-      new_ship_id,
-      embarkation_date: body.embarkation_date,
-      disembarkation_date: body.disembarkation_date,
-      embarkation_port: body.embarkation_port,
-      disembarkation_port: body.disembarkation_port,
-      changed_by_user_id: req.user.user_id,
-      notes: "Manual user update",
-    });
+    // Update ship history ONLY if ship changed
+    if (Number(old_ship_id) !== Number(new_ship_id)) {
+      const dateRes = await db.query(
+        `SELECT CURRENT_DATE::text AS change_date`
+      );
+
+      const changeDate =
+        body.embarkation_date || dateRes.rows[0].change_date;
+
+      await handleShipHistoryChange({
+        user_id: id,
+
+        // Previous ship details
+        old_company_id: current.company_id,
+        old_ship_id,
+        previous_embarkation_date: current.embarkation_date,
+
+        // New ship details
+        company_id: body.company_id ?? current.company_id,
+        new_ship_id,
+        new_embarkation_date: changeDate,
+
+        // Previous ship disembarkation date
+        change_date: changeDate,
+
+        embarkation_port: body.embarkation_port,
+        disembarkation_port: body.disembarkation_port,
+        changed_by_user_id: req.user.user_id,
+        notes: "Manual user update",
+      });
+    }
 
     return res.json({
       message: "User updated",
@@ -1968,12 +1996,18 @@ export const importUsersFromExcel = [
       const existingAllRes =
         allSids.length > 0
           ? await db.query(
-              `SELECT user_id, seafarer_id, ship_id
-               FROM users
-               WHERE company_id = $1
-                 AND seafarer_id = ANY($2::text[])`,
-              [company_id, allSids]
-            )
+            `SELECT
+            user_id,
+            seafarer_id,
+            company_id,
+            ship_id,
+            embarkation_date,
+            disembarkation_date
+          FROM users
+          WHERE company_id = $1
+            AND seafarer_id = ANY($2::text[])`,
+            [company_id, allSids]
+          )
           : { rows: [] };
 
       // Map seafarer_id -> existing user row
@@ -2059,7 +2093,7 @@ export const importUsersFromExcel = [
 
           const email =
             emailCandidate != null &&
-            String(emailCandidate).trim() !== ""
+              String(emailCandidate).trim() !== ""
               ? String(emailCandidate).trim()
               : null;
 
@@ -2158,11 +2192,11 @@ export const importUsersFromExcel = [
 
           let status =
             statusFromExcel != null &&
-            String(statusFromExcel).trim() !== ""
+              String(statusFromExcel).trim() !== ""
               ? String(statusFromExcel)
               : computeStatusFromDates({
-                  disembarkation_date: dis,
-                });
+                disembarkation_date: dis,
+              });
 
           // Auto role assignment:
           // If rank is senior -> role_id = 3 and force Onboard
@@ -2283,10 +2317,14 @@ export const importUsersFromExcel = [
             await handleShipHistoryChange({
               user_id: existingUser.user_id,
               company_id,
+              old_company_id: existingUser.company_id,
               old_ship_id: oldShip,
               new_ship_id: newShip,
-              embarkation_date: emb,
-              disembarkation_date: dis,
+
+              previous_embarkation_date: existingUser.embarkation_date,
+              new_embarkation_date: emb,
+              change_date: emb,
+
               embarkation_port,
               disembarkation_port,
               changed_by_user_id: req.user.user_id,
@@ -2476,8 +2514,11 @@ export const importUsersFromExcel = [
               company_id,
               old_ship_id: null,
               new_ship_id: ship_id,
-              embarkation_date: emb,
-              disembarkation_date: dis,
+
+              previous_embarkation_date: null,
+              new_embarkation_date: emb,
+              change_date: emb,
+
               embarkation_port,
               disembarkation_port,
               changed_by_user_id: req.user.user_id,
@@ -2961,13 +3002,13 @@ export const searchUsers = async (req, res) => {
     // ============================================================
     const requestedCompanyId =
       body.company_id != null &&
-      String(body.company_id).trim() !== ""
+        String(body.company_id).trim() !== ""
         ? String(body.company_id).trim()
         : null;
 
     const requestedShipId =
       body.ship_id != null &&
-      String(body.ship_id).trim() !== ""
+        String(body.ship_id).trim() !== ""
         ? Number.parseInt(String(body.ship_id), 10)
         : null;
 
@@ -3360,8 +3401,8 @@ export const searchUsers = async (req, res) => {
           const lastActivity =
             activity.last_activity_at
               ? new Date(
-                  activity.last_activity_at
-                ).toISOString()
+                activity.last_activity_at
+              ).toISOString()
               : null;
 
           activityMap.set(

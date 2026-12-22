@@ -10,7 +10,9 @@ import {
   getRequestedTrainings,          
   getRecentTrainingRequestCount,  
   requestIncidentTraining,
-  generateDashboard
+  generateDashboard,
+  getIncidentTraining,
+  getIncidentTrainingPrefill,
 } from "../controller/incidentsController.js";
 
 export const router = Router();
@@ -54,3 +56,17 @@ router.delete("/:id", deleteIncident);
 //router.patch("/:id/details", updateIncidentDetails);
 //ai
 router.post('/:incident_id/generate-dashboard', generateDashboard);
+
+// Get incident training status
+router.get(
+    "/:id/training",
+    requireAuth,
+    getIncidentTraining
+);
+
+// Get incident information for training creation
+router.get(
+    "/:id/training/prefill",
+    requireAuth,
+    getIncidentTrainingPrefill
+);

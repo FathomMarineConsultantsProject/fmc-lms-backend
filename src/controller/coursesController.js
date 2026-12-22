@@ -119,10 +119,12 @@ export async function getCourseAssessment(req, res) {
       canTake = !!enrollment.rows[0]?.entitled && completed;
     }
     const assessment = result.rows[0] || null;
-    return res.json({ assessment, can_generate: canGenerate, can_manage: canManage,
+    return res.json({
+      assessment, can_generate: canGenerate, can_manage: canManage,
       can_take: canTake && !!assessment?.is_published, completed,
       locked_reason: !assessment?.is_published ? 'Assessment is not published.'
-        : !canTake ? 'Complete this training to take its assessment.' : null });
+        : !canTake ? 'Complete this training to take its assessment.' : null
+    });
   } catch (error) {
     console.error('getCourseAssessment error:', error);
     return res.status(500).json({ message: 'Failed to fetch course assessment' });
@@ -141,10 +143,14 @@ export async function generateCourseAssessment(req, res) {
     if (linked.rowCount) return res.status(409).json({ message: 'Course already has an assessment', assessment_id: linked.rows[0].assessment_id });
     const context = await getCourseAssessmentContext(req, courseId);
     if (!context) return res.status(404).json({ message: 'Course not found or access denied' });
-    return generateAssessmentQuestions({ ...req, body: { title: context.title,
-      description: context.description, assessment_type: req.body.assessment_type,
-      question_count: req.body.question_count, difficulty_level: req.body.difficulty_level,
-      category: context.department.slice(0, 100) || undefined } }, res);
+    return generateAssessmentQuestions({
+      ...req, body: {
+        title: context.title,
+        description: context.description, assessment_type: req.body.assessment_type,
+        question_count: req.body.question_count, difficulty_level: req.body.difficulty_level,
+        category: context.department.slice(0, 100) || undefined
+      }
+    }, res);
   } catch (error) {
     console.error('generateCourseAssessment error:', error);
     return res.status(500).json({ message: 'Failed to generate course assessment' });
@@ -423,9 +429,9 @@ function toDateOnlyString(dateInput) {
 // ============================================================
 
 function engagementError(status, message) {
-    const error = new Error(message);
-    error.engagementStatus = status;
-    return error;
+  const error = new Error(message);
+  error.engagementStatus = status;
+  return error;
 }
 
 
@@ -435,25 +441,25 @@ function engagementError(status, message) {
 
 function engagementId(value, name) {
 
-    // Preserve BIGINT identifiers without JavaScript precision loss
+  // Preserve BIGINT identifiers without JavaScript precision loss
 
-    if (
-        typeof value !== "string" &&
-        !Number.isSafeInteger(value)
-    ) {
-        throw engagementError(400, `Invalid ${name}`);
-    }
+  if (
+    typeof value !== "string" &&
+    !Number.isSafeInteger(value)
+  ) {
+    throw engagementError(400, `Invalid ${name}`);
+  }
 
-    const text = String(value);
+  const text = String(value);
 
-    if (
-        !/^[1-9][0-9]{0,18}$/.test(text) ||
-        BigInt(text) > 9223372036854775807n
-    ) {
-        throw engagementError(400, `Invalid ${name}`);
-    }
+  if (
+    !/^[1-9][0-9]{0,18}$/.test(text) ||
+    BigInt(text) > 9223372036854775807n
+  ) {
+    throw engagementError(400, `Invalid ${name}`);
+  }
 
-    return text;
+  return text;
 }
 
 
@@ -463,33 +469,33 @@ function engagementId(value, name) {
 
 function engagementText(value, name, optional = false) {
 
-    // Allow empty values for optional written reviews
+  // Allow empty values for optional written reviews
 
-    if (
-        optional &&
-        (
-            value == null ||
-            (typeof value === "string" && !value.trim())
-        )
-    ) {
-        return null;
-    }
+  if (
+    optional &&
+    (
+      value == null ||
+      (typeof value === "string" && !value.trim())
+    )
+  ) {
+    return null;
+  }
 
-    // Validate required text and maximum length
+  // Validate required text and maximum length
 
-    if (
-        typeof value !== "string" ||
-        !value.trim() ||
-        [...value.trim()].length > 2000 ||
-        value.includes("\0")
-    ) {
-        throw engagementError(
-            400,
-            `${name} must contain 1 to 2000 characters`
-        );
-    }
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    [...value.trim()].length > 2000 ||
+    value.includes("\0")
+  ) {
+    throw engagementError(
+      400,
+      `${name} must contain 1 to 2000 characters`
+    );
+  }
 
-    return value.trim();
+  return value.trim();
 }
 
 
@@ -499,36 +505,36 @@ function engagementText(value, name, optional = false) {
 
 async function getCourseEngagementContext(req, client) {
 
-    // Extract authenticated user ID
+  // Extract authenticated user ID
 
-    const authId = getAuthUserId(req);
+  const authId = getAuthUserId(req);
 
-    if (!authId) {
-        throw engagementError(401, "Unauthorized");
-    }
+  if (!authId) {
+    throw engagementError(401, "Unauthorized");
+  }
 
-    const userId = engagementId(authId, "user ID");
+  const userId = engagementId(authId, "user ID");
 
-    // users.user_id is INTEGER in PostgreSQL
+  // users.user_id is INTEGER in PostgreSQL
 
-    if (BigInt(userId) > 2147483647n) {
-        throw engagementError(
-            401,
-            "Invalid authenticated user"
-        );
-    }
-
-    // Validate course ID
-
-    const courseId = engagementId(
-        req.params.courseId,
-        "course ID"
+  if (BigInt(userId) > 2147483647n) {
+    throw engagementError(
+      401,
+      "Invalid authenticated user"
     );
+  }
 
-    // Fetch current user information from the database
+  // Validate course ID
 
-    const userResult = await client.query(
-        `
+  const courseId = engagementId(
+    req.params.courseId,
+    "course ID"
+  );
+
+  // Fetch current user information from the database
+
+  const userResult = await client.query(
+    `
         SELECT
             user_id,
             role_id,
@@ -538,51 +544,51 @@ async function getCourseEngagementContext(req, client) {
         WHERE user_id = $1
         FOR SHARE
         `,
-        [userId]
+    [userId]
+  );
+
+  const user = userResult.rows[0];
+
+  if (!user) {
+    throw engagementError(401, "Unauthorized");
+  }
+
+  // Validate role
+
+  const roleId = Number(user.role_id);
+
+  if (![1, 2, 3, 4].includes(roleId)) {
+    throw engagementError(403, "Access denied");
+  }
+
+  // Non-superadmins must belong to a company
+
+  if (roleId !== 1 && !user.company_id) {
+    throw engagementError(
+      403,
+      "Company access required"
     );
+  }
 
-    const user = userResult.rows[0];
+  // Apply existing course access and scoping rules
 
-    if (!user) {
-        throw engagementError(401, "Unauthorized");
+  const scopedReq = { user };
+
+  const params = [courseId];
+
+  const scope = addScopeWhere(
+    scopedReq,
+    "c",
+    params,
+    {
+      includeGlobal: true
     }
+  );
 
-    // Validate role
+  // Validate course existence and access
 
-    const roleId = Number(user.role_id);
-
-    if (![1, 2, 3, 4].includes(roleId)) {
-        throw engagementError(403, "Access denied");
-    }
-
-    // Non-superadmins must belong to a company
-
-    if (roleId !== 1 && !user.company_id) {
-        throw engagementError(
-            403,
-            "Company access required"
-        );
-    }
-
-    // Apply existing course access and scoping rules
-
-    const scopedReq = { user };
-
-    const params = [courseId];
-
-    const scope = addScopeWhere(
-        scopedReq,
-        "c",
-        params,
-        {
-            includeGlobal: true
-        }
-    );
-
-    // Validate course existence and access
-
-    const courseResult = await client.query(
-        `
+  const courseResult = await client.query(
+    `
         SELECT
             c.id,
             c.company_id,
@@ -593,37 +599,37 @@ async function getCourseEngagementContext(req, client) {
         ${scope}
         FOR SHARE
         `,
-        params
+    params
+  );
+
+  const course = courseResult.rows[0];
+
+  if (!course) {
+    throw engagementError(
+      404,
+      "Course not found"
     );
+  }
 
-    const course = courseResult.rows[0];
+  // Return authenticated engagement context
 
-    if (!course) {
-        throw engagementError(
-            404,
-            "Course not found"
-        );
-    }
+  return {
 
-    // Return authenticated engagement context
+    courseId,
 
-    return {
+    userId: user.user_id,
 
-        courseId,
+    roleId,
 
-        userId: user.user_id,
+    isSuperadmin: roleId === 1,
 
-        roleId,
+    canModerate: [1, 2, 3].includes(roleId),
 
-        isSuperadmin: roleId === 1,
-
-        canModerate: [1, 2, 3].includes(roleId),
-
-        companyId:
-            course.company_id ??
-            user.company_id ??
-            null
-    };
+    companyId:
+      course.company_id ??
+      user.company_id ??
+      null
+  };
 }
 
 
@@ -633,11 +639,11 @@ async function getCourseEngagementContext(req, client) {
 
 function engagementScope(ctx) {
 
-    return [
-        ctx.courseId,
-        ctx.isSuperadmin,
-        ctx.companyId
-    ];
+  return [
+    ctx.courseId,
+    ctx.isSuperadmin,
+    ctx.companyId
+  ];
 }
 
 
@@ -647,7 +653,7 @@ function engagementScope(ctx) {
 
 function engagementVisibility(alias) {
 
-    return `
+  return `
         (
             $2::boolean
             OR ${alias}.company_id
@@ -663,7 +669,7 @@ function engagementVisibility(alias) {
 
 function engagementOwner(ctx, row) {
 
-    return String(row.user_id) === String(ctx.userId);
+  return String(row.user_id) === String(ctx.userId);
 }
 
 
@@ -673,95 +679,95 @@ function engagementOwner(ctx, row) {
 
 async function runCourseEngagement(req, res, operation) {
 
-    let client;
+  let client;
 
-    try {
+  try {
 
-        // Acquire database connection
+    // Acquire database connection
 
-        client = await db.connect();
+    client = await db.connect();
 
-        // Start transaction
+    // Start transaction
 
-        await client.query("BEGIN");
+    await client.query("BEGIN");
 
-        // Validate authentication and course access
+    // Validate authentication and course access
 
-        const ctx = await getCourseEngagementContext(
-            req,
-            client
+    const ctx = await getCourseEngagementContext(
+      req,
+      client
+    );
+
+    // Execute controller operation
+
+    const result = await operation(client, ctx);
+
+    // Commit transaction
+
+    await client.query("COMMIT");
+
+    // Return successful response
+
+    return res
+      .status(result.status ?? 200)
+      .json({
+        success: true,
+        ...result.body
+      });
+
+  } catch (error) {
+
+    // Roll back transaction on failure
+
+    if (client) {
+
+      try {
+
+        await client.query("ROLLBACK");
+
+      } catch (rollbackError) {
+
+        console.error(
+          "Course engagement rollback:",
+          rollbackError
         );
-
-        // Execute controller operation
-
-        const result = await operation(client, ctx);
-
-        // Commit transaction
-
-        await client.query("COMMIT");
-
-        // Return successful response
-
-        return res
-            .status(result.status ?? 200)
-            .json({
-                success: true,
-                ...result.body
-            });
-
-    } catch (error) {
-
-        // Roll back transaction on failure
-
-        if (client) {
-
-            try {
-
-                await client.query("ROLLBACK");
-
-            } catch (rollbackError) {
-
-                console.error(
-                    "Course engagement rollback:",
-                    rollbackError
-                );
-            }
-        }
-
-        // Determine HTTP status code
-
-        const status = error.engagementStatus || 500;
-
-        // Log unexpected server errors
-
-        if (status === 500) {
-
-            console.error(
-                "Course engagement error:",
-                error
-            );
-        }
-
-        // Return error response
-
-        return res.status(status).json({
-
-            success: false,
-
-            message:
-                status === 500
-                    ? "Course engagement request failed"
-                    : error.message
-        });
-
-    } finally {
-
-        // Release database connection
-
-        if (client) {
-            client.release();
-        }
+      }
     }
+
+    // Determine HTTP status code
+
+    const status = error.engagementStatus || 500;
+
+    // Log unexpected server errors
+
+    if (status === 500) {
+
+      console.error(
+        "Course engagement error:",
+        error
+      );
+    }
+
+    // Return error response
+
+    return res.status(status).json({
+
+      success: false,
+
+      message:
+        status === 500
+          ? "Course engagement request failed"
+          : error.message
+    });
+
+  } finally {
+
+    // Release database connection
+
+    if (client) {
+      client.release();
+    }
+  }
 }
 
 
@@ -770,14 +776,14 @@ async function runCourseEngagement(req, res, operation) {
 // ============================================================
 
 async function findEngagementComment(
-    client,
-    ctx,
-    commentId,
-    lock = false
+  client,
+  ctx,
+  commentId,
+  lock = false
 ) {
 
-    const result = await client.query(
-        `
+  const result = await client.query(
+    `
         SELECT cc.*
 
         FROM course_comments cc
@@ -792,23 +798,23 @@ async function findEngagementComment(
 
         ${lock ? "FOR UPDATE" : ""}
         `,
-        [
-            ...engagementScope(ctx),
-            commentId
-        ]
+    [
+      ...engagementScope(ctx),
+      commentId
+    ]
+  );
+
+  // Validate comment existence and accessibility
+
+  if (!result.rows[0]) {
+
+    throw engagementError(
+      404,
+      "Comment not found"
     );
+  }
 
-    // Validate comment existence and accessibility
-
-    if (!result.rows[0]) {
-
-        throw engagementError(
-            404,
-            "Comment not found"
-        );
-    }
-
-    return result.rows[0];
+  return result.rows[0];
 }
 
 
@@ -818,8 +824,8 @@ async function findEngagementComment(
 
 async function canReviewCourse(client, ctx) {
 
-    const result = await client.query(
-        `
+  const result = await client.query(
+    `
         SELECT EXISTS (
             SELECT 1
             FROM course_enrollments ce
@@ -828,20 +834,55 @@ async function canReviewCourse(client, ctx) {
               AND ce.completion_status = 'completed'
         ) AS eligible
         `,
-        [
-            ctx.courseId,
-            ctx.userId
-        ]
-    );
+    [
+      ctx.courseId,
+      ctx.userId
+    ]
+  );
 
-    return result.rows[0]?.eligible === true;
+  return result.rows[0]?.eligible === true;
 }
 //=====================================================================
 export async function createCourse(req, res) {
-  const client = await db.connect();
+  let client;
+  let transactionStarted = false;
+  let incidentId = null;
 
   try {
-    const { errors, payload } = validateCoursePayload(req.body, false);
+    // =====================================================
+    // 1. Extract optional incident ID
+    // =====================================================
+
+    const {
+      incident_id,
+      ...coursePayload
+    } = req.body ?? {};
+
+    incidentId = incident_id ?? null;
+
+    // Validate incident UUID if provided.
+    if (
+      incidentId !== null &&
+      (
+        typeof incidentId !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          incidentId
+        )
+      )
+    ) {
+      return res.status(400).json({
+        message: "Invalid incident ID",
+      });
+    }
+
+    // =====================================================
+    // 2. Existing course payload validation
+    // =====================================================
+
+    const { errors, payload } = validateCoursePayload(
+      coursePayload,
+      false
+    );
 
     if (errors.length) {
       return res.status(400).json({
@@ -851,48 +892,280 @@ export async function createCourse(req, res) {
     }
 
     const authUserId = getAuthUserId(req);
-    const scope = getCreateScope(req);
+
+
+    // =====================================================
+    // 3. Start database transaction
+    // =====================================================
+
+    client = await db.connect();
 
     await client.query("BEGIN");
 
-    const prefixSource = payload.predefined_course_title || payload.title;
-    const certificatePrefix = generateCertificatePrefix(prefixSource);
+    transactionStarted = true;
+
+    let scope;
+
+    let incidentTrainingMapping = null;
+
+    // =====================================================
+    // 4. Incident-based training validation
+    // =====================================================
+
+    if (incidentId !== null) {
+      // Retrieve authenticated user's current information.
+      const userResult = await client.query(
+        `
+        SELECT
+          user_id,
+          role_id,
+          company_id
+        FROM public.users
+        WHERE user_id = $1
+        `,
+        [authUserId]
+      );
+
+      if (!userResult.rows.length) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(401).json({
+          message: "Authenticated user not found",
+        });
+      }
+
+      const user = userResult.rows[0];
+
+      const roleId = Number(user.role_id);
+
+      const isSuperadmin = roleId === 1;
+
+      const isAdmin = roleId === 2;
+
+      // Only Superadmin and Admin can create
+      // incident-based training.
+      if (!isSuperadmin && !isAdmin) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(403).json({
+          message: "Only Superadmin and Admin can create incident-based training",
+        });
+      }
+
+      // Admin must be associated with a company.
+      if (isAdmin && !user.company_id) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(403).json({
+          message: "User is not associated with a company",
+        });
+      }
+
+      // ===================================================
+      // 4.1. Determine incident training ownership
+      // ===================================================
+
+      scope = {
+        company_id: isSuperadmin
+          ? null
+          : user.company_id,
+
+        // Incident training is global or company-wide.
+        // It is not restricted to a single ship.
+        ship_id: null,
+      };
+
+      // ===================================================
+      // 4.2. Retrieve incident
+      // ===================================================
+
+      const incidentResult = await client.query(
+        `
+        SELECT
+          ir.incident_id,
+          ir.title,
+          ir.company_id,
+          ir.ship_id,
+          ir.visible_to_ship_only,
+
+          EXISTS (
+            SELECT 1
+            FROM public.users u
+            WHERE u.user_id = ir.reported_by_user_id
+              AND u.role_id = 1
+          ) AS created_by_superadmin
+
+        FROM public.incident_reports ir
+
+        WHERE ir.incident_id = $1
+          AND ir.is_deleted IS NOT TRUE
+
+        FOR SHARE OF ir
+        `,
+        [incidentId]
+      );
+
+      if (!incidentResult.rows.length) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(404).json({
+          message: "Incident not found",
+        });
+      }
+
+      const incident = incidentResult.rows[0];
+
+      // ===================================================
+      // 4.3. Validate incident access
+      // ===================================================
+
+      const belongsToCompany =
+        user.company_id !== null &&
+        incident.company_id !== null &&
+        String(user.company_id) ===
+        String(incident.company_id);
+
+      const createdBySuperadmin =
+        incident.created_by_superadmin === true;
+
+      const canAccessIncident =
+        isSuperadmin ||
+        belongsToCompany ||
+        createdBySuperadmin;
+
+      if (!canAccessIncident) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(403).json({
+          message: "You do not have access to this incident",
+        });
+      }
+
+      // ===================================================
+      // 4.4. Check existing training for the same scope
+      // ===================================================
+
+      const existingTrainingResult = await client.query(
+        `
+        SELECT
+          itm.mapping_id,
+          itm.course_id,
+          itm.company_id,
+          c.title,
+          c.status,
+          c.deleted_at
+
+        FROM public.incident_training_mapping itm
+
+        INNER JOIN public.courses c
+          ON c.id = itm.course_id
+
+        WHERE itm.incident_id = $1
+          AND itm.company_id
+              IS NOT DISTINCT FROM $2::uuid
+
+        LIMIT 1
+        `,
+        [
+          incidentId,
+          scope.company_id,
+        ]
+      );
+
+      if (existingTrainingResult.rows.length > 0) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(409).json({
+          message: isSuperadmin
+            ? "Global training already exists for this incident"
+            : "Company training already exists for this incident",
+
+          existing_training:
+            existingTrainingResult.rows[0],
+        });
+      }
+
+    } else {
+      // ===================================================
+      // 5. Normal course creation
+      // ===================================================
+
+      // Preserve existing ownership and scope behaviour
+      // for normal courses and standalone training.
+      scope = getCreateScope(req);
+    }
+
+    // =====================================================
+    // 6. Generate certificate prefix
+    // =====================================================
+
+    const prefixSource =
+      payload.predefined_course_title || payload.title;
+
+    const certificatePrefix =
+      generateCertificatePrefix(prefixSource);
+
+    // =====================================================
+    // 7. Create course
+    // =====================================================
 
     const courseInsert = await client.query(
       `
-INSERT INTO courses (
-  title,
-  description,
-  department,
-  predefined_course_title,
-  status,
-  content_mode,
-  certificate_prefix,
-  company_id,
-  ship_id,
-  created_by,
-  updated_by,
-  ranks,
-  ship_types
-)
-VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8, $9, $9, $10, $11)
-RETURNING
-  id,
-  title,
-  description,
-  department,
-  predefined_course_title,
-  status,
-  content_mode,
-  certificate_prefix,
-  company_id,
-  ship_id,
-  created_by,
-  updated_by,
-  created_at,
-  updated_at,
-  deleted_at
-`,
+      INSERT INTO courses (
+        title,
+        description,
+        department,
+        predefined_course_title,
+        status,
+        content_mode,
+        certificate_prefix,
+        company_id,
+        ship_id,
+        created_by,
+        updated_by,
+        ranks,
+        ship_types
+      )
+
+      VALUES (
+        $1,
+        $2,
+        $3,
+        $4,
+        'draft',
+        $5,
+        $6,
+        $7,
+        $8,
+        $9,
+        $9,
+        $10,
+        $11
+      )
+
+      RETURNING
+        id,
+        title,
+        description,
+        department,
+        predefined_course_title,
+        status,
+        content_mode,
+        certificate_prefix,
+        company_id,
+        ship_id,
+        created_by,
+        updated_by,
+        created_at,
+        updated_at,
+        deleted_at
+      `,
       [
         payload.title,
         payload.description,
@@ -904,50 +1177,97 @@ RETURNING
         scope.ship_id,
         authUserId,
         payload.ranks,
-        payload.ship_types
+        payload.ship_types,
       ]
     );
 
     const course = courseInsert.rows[0];
 
+    // =====================================================
+    // 8. Create incident-to-training mapping
+    // =====================================================
+
+    if (incidentId !== null) {
+      const mappingInsert = await client.query(
+        `
+        INSERT INTO public.incident_training_mapping (
+          incident_id,
+          course_id,
+          company_id,
+          created_by
+        )
+
+        VALUES (
+          $1,
+          $2,
+          $3,
+          $4
+        )
+
+        RETURNING
+          mapping_id,
+          incident_id,
+          course_id,
+          company_id,
+          created_by,
+          created_at,
+          updated_at
+        `,
+        [
+          incidentId,
+          course.id,
+          course.company_id,
+          authUserId,
+        ]
+      );
+
+      incidentTrainingMapping = mappingInsert.rows[0];
+    }
+
+    // =====================================================
+    // 9. Create certificate issue
+    // =====================================================
+
     const certificateIssueInsert = await client.query(
       `
-  INSERT INTO certificate_issues (
-    source_type,
-    course_id,
-    assessment_id,
-    certificate_name,
-    certificate_description,
-    notes,
-    issuing_authority,
-    issue_date,
-    expiry_date,
-    issued_by_user_id,
-    issued_by_name_snapshot,
-    company_id,
-    ship_id,
-    created_at,
-    updated_at
-  )
-  VALUES (
-  'course',
-  $1,
-  NULL,
-  $2,
-  $3,
-  NULL,
-  'Fathom Marine Consultants',
-  NOW(),
-  $4,
-  $5,
-  NULL,
-  $6,
-  $7,
-  NOW(),
-  NOW()
-    )
-  RETURNING *
-  `,
+      INSERT INTO certificate_issues (
+        source_type,
+        course_id,
+        assessment_id,
+        certificate_name,
+        certificate_description,
+        notes,
+        issuing_authority,
+        issue_date,
+        expiry_date,
+        issued_by_user_id,
+        issued_by_name_snapshot,
+        company_id,
+        ship_id,
+        created_at,
+        updated_at
+      )
+
+      VALUES (
+        'course',
+        $1,
+        NULL,
+        $2,
+        $3,
+        NULL,
+        'Fathom Marine Consultants',
+        NOW(),
+        $4,
+        $5,
+        NULL,
+        $6,
+        $7,
+        NOW(),
+        NOW()
+      )
+
+      RETURNING *
+      `,
       [
         course.id,
         course.title,
@@ -959,6 +1279,10 @@ RETURNING
       ]
     );
 
+    // =====================================================
+    // 10. Create course contents
+    // =====================================================
+
     const insertedContents = [];
 
     for (let i = 0; i < payload.contents.length; i++) {
@@ -966,25 +1290,34 @@ RETURNING
 
       const contentInsert = await client.query(
         `
-          INSERT INTO course_contents (
-            course_id,
-            content_title,
-            content_description,
-            content_type,
-            youtube_url,
-            sort_order
-          )
-          VALUES ($1, $2, $3, $4, $5, $6)
-          RETURNING
-            id,
-            course_id,
-            content_title,
-            content_description,
-            content_type,
-            youtube_url,
-            sort_order,
-            created_at,
-            updated_at
+        INSERT INTO course_contents (
+          course_id,
+          content_title,
+          content_description,
+          content_type,
+          youtube_url,
+          sort_order
+        )
+
+        VALUES (
+          $1,
+          $2,
+          $3,
+          $4,
+          $5,
+          $6
+        )
+
+        RETURNING
+          id,
+          course_id,
+          content_title,
+          content_description,
+          content_type,
+          youtube_url,
+          sort_order,
+          created_at,
+          updated_at
         `,
         [
           course.id,
@@ -999,25 +1332,80 @@ RETURNING
       insertedContents.push(contentInsert.rows[0]);
     }
 
+    // =====================================================
+    // 11. Commit transaction
+    // =====================================================
+
     await client.query("COMMIT");
 
+    transactionStarted = false;
+
+    // =====================================================
+    // 12. Return response
+    // =====================================================
+
     return res.status(201).json({
-      message: "Course created successfully",
+      message: incidentId !== null
+        ? "Incident training created successfully"
+        : "Course created successfully",
+
       course: {
         ...course,
         contents: insertedContents,
       },
-      certificate_issue: certificateIssueInsert.rows[0],
+
+      certificate_issue:
+        certificateIssueInsert.rows[0],
+
+      ...(incidentId !== null && {
+        incident_training_mapping:
+          incidentTrainingMapping,
+      }),
     });
+
   } catch (error) {
-    await client.query("ROLLBACK");
+
+    // Roll back course, mapping, certificate and contents
+    // if any database operation fails.
+    if (client && transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error(
+          "createCourse rollback error:",
+          rollbackError
+        );
+      }
+    }
+
     console.error("createCourse error:", error);
+
+    // =====================================================
+    // Handle duplicate incident training
+    // =====================================================
+
+    if (
+      error.code === "23505" &&
+      [
+        "uq_itm_incident_company",
+        "uq_itm_incident_global",
+      ].includes(error.constraint)
+    ) {
+      return res.status(409).json({
+        message: "Training already exists for this incident and scope",
+      });
+    }
+
     return res.status(500).json({
-      message: "Failed to create course",
-      error: error.message,
+      message: incidentId !== null
+        ? "Failed to create incident training"
+        : "Failed to create course",
     });
+
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 }
 
@@ -1349,12 +1737,27 @@ export async function updateCourse(req, res) {
 }
 
 export async function deleteCourse(req, res) {
-  try {
-    const courseId = Number(req.params.id);
+  let client;
+  let transactionStarted = false;
 
-    if (!courseId || Number.isNaN(courseId)) {
-      return res.status(400).json({ message: "Invalid course id" });
+  try {
+    const courseId = req.params.id;
+
+    if (!/^[1-9]\d*$/.test(String(courseId))) {
+      return res.status(400).json({
+        message: "Invalid course id",
+      });
     }
+
+    client = await db.connect();
+
+    await client.query("BEGIN");
+
+    transactionStarted = true;
+
+    // =====================================================
+    // 1. Soft delete course using existing scope validation
+    // =====================================================
 
     const params = [courseId];
 
@@ -1371,23 +1774,68 @@ export async function deleteCourse(req, res) {
       RETURNING c.id
     `;
 
-    const result = await db.query(query, params);
+    const result = await client.query(
+      query,
+      params
+    );
 
     if (!result.rowCount) {
+      await client.query("ROLLBACK");
+
+      transactionStarted = false;
+
       return res.status(404).json({
         message: "Course not found or already deleted",
       });
     }
 
+    // =====================================================
+    // 2. Remove incident-to-training mapping, if available
+    // =====================================================
+
+    await client.query(
+      `
+      DELETE FROM public.incident_training_mapping
+      WHERE course_id = $1
+      `,
+      [courseId]
+    );
+
+    // =====================================================
+    // 3. Commit transaction
+    // =====================================================
+
+    await client.query("COMMIT");
+
+    transactionStarted = false;
+
     return res.json({
       message: "Course deleted successfully",
     });
+
   } catch (error) {
+
+    if (client && transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error(
+          "deleteCourse rollback error:",
+          rollbackError
+        );
+      }
+    }
+
     console.error("deleteCourse error:", error);
+
     return res.status(500).json({
       message: "Failed to delete course",
-      error: error.message,
     });
+
+  } finally {
+    if (client) {
+      client.release();
+    }
   }
 }
 
@@ -2205,14 +2653,14 @@ export async function replaceCourseContentMedia(req, res) {
       return res.status(404).json({ message: "Media not found" });
     }
 
-    if (existing.rows[0].bucket_name && existing.rows[0].object_key) {
-      await s3.send(
-        new DeleteObjectCommand({
-          Bucket: existing.rows[0].bucket_name,
-          Key: existing.rows[0].object_key,
-        })
-      );
-    }
+    // if (existing.rows[0].bucket_name && existing.rows[0].object_key) {
+    //   await s3.send(
+    //     new DeleteObjectCommand({
+    //       Bucket: existing.rows[0].bucket_name,
+    //       Key: existing.rows[0].object_key,
+    //     })
+    //   );
+    // }
 
     const storedFileName = buildStoredFileName(file.originalname);
     const s3Key = `courses/${courseId}/contents/${contentId}/${storedFileName}`;
@@ -2253,7 +2701,19 @@ export async function replaceCourseContentMedia(req, res) {
     );
 
     await client.query("COMMIT");
-
+    // Delete the old file after successful commit
+    try {
+      if (existing.rows[0].bucket_name && existing.rows[0].object_key) {
+        await s3.send(
+          new DeleteObjectCommand({
+            Bucket: existing.rows[0].bucket_name,
+            Key: existing.rows[0].object_key,
+          })
+        );
+      }
+    } catch (deleteError) {
+      console.error("Failed to delete old S3 file:", deleteError);
+    }
     return res.json({ message: "Media replaced successfully" });
   } catch (error) {
     await client.query("ROLLBACK");
@@ -3143,56 +3603,56 @@ export async function assignCourseToShips(req, res) {
 
 export async function createCourseComment(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            const text = engagementText(
-                req.body?.comment_text,
-                "comment_text"
-            );
+      const text = engagementText(
+        req.body?.comment_text,
+        "comment_text"
+      );
 
-            const parentId =
-                req.body?.parent_comment_id == null
-                    ? null
-                    : engagementId(
-                        req.body.parent_comment_id,
-                        "parent comment ID"
-                    );
+      const parentId =
+        req.body?.parent_comment_id == null
+          ? null
+          : engagementId(
+            req.body.parent_comment_id,
+            "parent comment ID"
+          );
 
-            let companyId = ctx.companyId;
+      let companyId = ctx.companyId;
 
-            // Validate parent comment when creating a reply
+      // Validate parent comment when creating a reply
 
-            if (parentId !== null) {
+      if (parentId !== null) {
 
-                const parent = await findEngagementComment(
-                    client,
-                    ctx,
-                    parentId,
-                    true
-                );
+        const parent = await findEngagementComment(
+          client,
+          ctx,
+          parentId,
+          true
+        );
 
-                // Restrict replies to a single level
+        // Restrict replies to a single level
 
-                if (parent.parent_comment_id !== null) {
+        if (parent.parent_comment_id !== null) {
 
-                    throw engagementError(
-                        400,
-                        "Replies are limited to one level"
-                    );
-                }
+          throw engagementError(
+            400,
+            "Replies are limited to one level"
+          );
+        }
 
-                // Maintain the parent comment's company scope
+        // Maintain the parent comment's company scope
 
-                companyId = parent.company_id;
-            }
+        companyId = parent.company_id;
+      }
 
-            // Insert comment or reply
+      // Insert comment or reply
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 INSERT INTO course_comments (
                     course_id,
                     user_id,
@@ -3203,30 +3663,30 @@ export async function createCourseComment(req, res) {
                 VALUES ($1, $2, $3, $4, $5)
                 RETURNING *
                 `,
-                [
-                    ctx.courseId,
-                    ctx.userId,
-                    companyId,
-                    parentId,
-                    text
-                ]
-            );
+        [
+          ctx.courseId,
+          ctx.userId,
+          companyId,
+          parentId,
+          text
+        ]
+      );
 
-            return {
+      return {
 
-                status: 201,
+        status: 201,
 
-                body: {
+        body: {
 
-                    message: parentId
-                        ? "Reply added successfully"
-                        : "Comment added successfully",
+          message: parentId
+            ? "Reply added successfully"
+            : "Comment added successfully",
 
-                    comment: result.rows[0]
-                }
-            };
+          comment: result.rows[0]
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -3237,13 +3697,13 @@ export async function createCourseComment(req, res) {
 
 export async function getCourseComments(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 SELECT
                     cc.comment_id,
                     cc.course_id,
@@ -3290,35 +3750,35 @@ export async function getCourseComments(req, res) {
                     cc.created_at DESC,
                     cc.comment_id DESC
                 `,
-                engagementScope(ctx)
-            );
+        engagementScope(ctx)
+      );
 
-            // Add comment-level permissions
+      // Add comment-level permissions
 
-            const comments = result.rows.map(row => ({
+      const comments = result.rows.map(row => ({
 
-                ...row,
+        ...row,
 
-                can_edit: engagementOwner(ctx, row),
+        can_edit: engagementOwner(ctx, row),
 
-                can_delete:
-                    engagementOwner(ctx, row) ||
-                    ctx.canModerate
-            }));
+        can_delete:
+          engagementOwner(ctx, row) ||
+          ctx.canModerate
+      }));
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Comments fetched successfully",
+          message: "Comments fetched successfully",
 
-                    total_comments: comments.length,
+          total_comments: comments.length,
 
-                    comments
-                }
-            };
+          comments
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -3329,41 +3789,41 @@ export async function getCourseComments(req, res) {
 
 export async function getCourseCommentReplies(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            // Validate comment ID
+      // Validate comment ID
 
-            const commentId = engagementId(
-                req.params.commentId,
-                "comment ID"
-            );
+      const commentId = engagementId(
+        req.params.commentId,
+        "comment ID"
+      );
 
-            // Validate parent comment and access
+      // Validate parent comment and access
 
-            const parent = await findEngagementComment(
-                client,
-                ctx,
-                commentId,
-                true
-            );
+      const parent = await findEngagementComment(
+        client,
+        ctx,
+        commentId,
+        true
+      );
 
-            // Only root comments can have replies
+      // Only root comments can have replies
 
-            if (parent.parent_comment_id !== null) {
+      if (parent.parent_comment_id !== null) {
 
-                throw engagementError(
-                    400,
-                    "Only root comments have replies"
-                );
-            }
+        throw engagementError(
+          400,
+          "Only root comments have replies"
+        );
+      }
 
-            // Fetch all active replies
+      // Fetch all active replies
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 SELECT
                     cc.comment_id,
                     cc.course_id,
@@ -3396,39 +3856,39 @@ export async function getCourseCommentReplies(req, res) {
                     cc.created_at ASC,
                     cc.comment_id ASC
                 `,
-                [
-                    ...engagementScope(ctx),
-                    commentId,
-                    parent.company_id
-                ]
-            );
+        [
+          ...engagementScope(ctx),
+          commentId,
+          parent.company_id
+        ]
+      );
 
-            // Add reply-level permissions
+      // Add reply-level permissions
 
-            const replies = result.rows.map(row => ({
+      const replies = result.rows.map(row => ({
 
-                ...row,
+        ...row,
 
-                can_edit: engagementOwner(ctx, row),
+        can_edit: engagementOwner(ctx, row),
 
-                can_delete:
-                    engagementOwner(ctx, row) ||
-                    ctx.canModerate
-            }));
+        can_delete:
+          engagementOwner(ctx, row) ||
+          ctx.canModerate
+      }));
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Replies fetched successfully",
+          message: "Replies fetched successfully",
 
-                    total_replies: replies.length,
+          total_replies: replies.length,
 
-                    replies
-                }
-            };
+          replies
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -3439,48 +3899,48 @@ export async function getCourseCommentReplies(req, res) {
 
 export async function updateCourseComment(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            // Validate comment ID
+      // Validate comment ID
 
-            const commentId = engagementId(
-                req.params.commentId,
-                "comment ID"
-            );
+      const commentId = engagementId(
+        req.params.commentId,
+        "comment ID"
+      );
 
-            // Validate updated comment text
+      // Validate updated comment text
 
-            const text = engagementText(
-                req.body?.comment_text,
-                "comment_text"
-            );
+      const text = engagementText(
+        req.body?.comment_text,
+        "comment_text"
+      );
 
-            // Validate comment existence and access
+      // Validate comment existence and access
 
-            const row = await findEngagementComment(
-                client,
-                ctx,
-                commentId,
-                true
-            );
+      const row = await findEngagementComment(
+        client,
+        ctx,
+        commentId,
+        true
+      );
 
-            // Only the author can edit the comment
+      // Only the author can edit the comment
 
-            if (!engagementOwner(ctx, row)) {
+      if (!engagementOwner(ctx, row)) {
 
-                throw engagementError(
-                    403,
-                    "You can edit only your own comments"
-                );
-            }
+        throw engagementError(
+          403,
+          "You can edit only your own comments"
+        );
+      }
 
-            // Update comment or reply
+      // Update comment or reply
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 UPDATE course_comments
 
                 SET comment_text = $1
@@ -3493,24 +3953,24 @@ export async function updateCourseComment(req, res) {
 
                 RETURNING *
                 `,
-                [
-                    text,
-                    ctx.courseId,
-                    commentId
-                ]
-            );
+        [
+          text,
+          ctx.courseId,
+          commentId
+        ]
+      );
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Comment updated successfully",
+          message: "Comment updated successfully",
 
-                    comment: result.rows[0]
-                }
-            };
+          comment: result.rows[0]
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -3521,44 +3981,44 @@ export async function updateCourseComment(req, res) {
 
 export async function deleteCourseComment(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            // Validate comment ID
+      // Validate comment ID
 
-            const commentId = engagementId(
-                req.params.commentId,
-                "comment ID"
-            );
+      const commentId = engagementId(
+        req.params.commentId,
+        "comment ID"
+      );
 
-            // Validate comment existence and access
+      // Validate comment existence and access
 
-            const row = await findEngagementComment(
-                client,
-                ctx,
-                commentId,
-                true
-            );
+      const row = await findEngagementComment(
+        client,
+        ctx,
+        commentId,
+        true
+      );
 
-            // Author or authorized moderator can delete
+      // Author or authorized moderator can delete
 
-            if (
-                !engagementOwner(ctx, row) &&
-                !ctx.canModerate
-            ) {
+      if (
+        !engagementOwner(ctx, row) &&
+        !ctx.canModerate
+      ) {
 
-                throw engagementError(
-                    403,
-                    "You cannot delete this comment"
-                );
-            }
+        throw engagementError(
+          403,
+          "You cannot delete this comment"
+        );
+      }
 
-            // Soft-delete comment and its direct replies
+      // Soft-delete comment and its direct replies
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 UPDATE course_comments
 
                 SET
@@ -3577,25 +4037,25 @@ export async function deleteCourseComment(req, res) {
                       OR parent_comment_id = $3
                   )
                 `,
-                [
-                    ctx.userId,
-                    ctx.courseId,
-                    commentId,
-                    row.company_id
-                ]
-            );
+        [
+          ctx.userId,
+          ctx.courseId,
+          commentId,
+          row.company_id
+        ]
+      );
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Comment deleted successfully",
+          message: "Comment deleted successfully",
 
-                    deleted_count: result.rowCount
-                }
-            };
+          deleted_count: result.rowCount
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -3611,49 +4071,49 @@ export async function deleteCourseComment(req, res) {
 
 export async function upsertCourseReview(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            const rating = req.body?.rating;
+      const rating = req.body?.rating;
 
-            // Validate rating
+      // Validate rating
 
-            if (
-                !Number.isInteger(rating) ||
-                rating < 1 ||
-                rating > 5
-            ) {
+      if (
+        !Number.isInteger(rating) ||
+        rating < 1 ||
+        rating > 5
+      ) {
 
-                throw engagementError(
-                    400,
-                    "rating must be an integer between 1 and 5"
-                );
-            }
+        throw engagementError(
+          400,
+          "rating must be an integer between 1 and 5"
+        );
+      }
 
-            // Validate optional written review
+      // Validate optional written review
 
-            const text = engagementText(
-                req.body?.review_text,
-                "review_text",
-                true
-            );
+      const text = engagementText(
+        req.body?.review_text,
+        "review_text",
+        true
+      );
 
-            // Verify training completion and enrollment eligibility
+      // Verify training completion and enrollment eligibility
 
-            if (!await canReviewCourse(client, ctx)) {
+      if (!await canReviewCourse(client, ctx)) {
 
-                throw engagementError(
-                    403,
-                    "Complete an eligible training before submitting a review"
-                );
-            }
+        throw engagementError(
+          403,
+          "Complete an eligible training before submitting a review"
+        );
+      }
 
-            // Insert new review or update existing review
+      // Insert new review or update existing review
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 INSERT INTO course_reviews (
                     course_id,
                     user_id,
@@ -3688,36 +4148,36 @@ export async function upsertCourseReview(req, res) {
 
                 RETURNING *
                 `,
-                [
-                    ctx.courseId,
-                    ctx.userId,
-                    ctx.companyId,
-                    rating,
-                    text
-                ]
-            );
+        [
+          ctx.courseId,
+          ctx.userId,
+          ctx.companyId,
+          rating,
+          text
+        ]
+      );
 
-            // Prevent restoration of reviews removed by moderators
+      // Prevent restoration of reviews removed by moderators
 
-            if (!result.rowCount) {
+      if (!result.rowCount) {
 
-                throw engagementError(
-                    409,
-                    "Review cannot be restored or updated. Contact an administrator."
-                );
-            }
+        throw engagementError(
+          409,
+          "Review cannot be restored or updated. Contact an administrator."
+        );
+      }
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Rating and review saved successfully",
+          message: "Rating and review saved successfully",
 
-                    review: result.rows[0]
-                }
-            };
+          review: result.rows[0]
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -3728,15 +4188,15 @@ export async function upsertCourseReview(req, res) {
 
 export async function getMyCourseReview(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            // Fetch logged-in user's active review
+      // Fetch logged-in user's active review
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 SELECT cr.*
 
                 FROM course_reviews cr
@@ -3749,32 +4209,32 @@ export async function getMyCourseReview(req, res) {
 
                   AND cr.deleted_at IS NULL
                 `,
-                [
-                    ...engagementScope(ctx),
-                    ctx.userId
-                ]
-            );
+        [
+          ...engagementScope(ctx),
+          ctx.userId
+        ]
+      );
 
-            // Check whether user is eligible to submit a review
+      // Check whether user is eligible to submit a review
 
-            const eligible = await canReviewCourse(
-                client,
-                ctx
-            );
+      const eligible = await canReviewCourse(
+        client,
+        ctx
+      );
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Review fetched successfully",
+          message: "Review fetched successfully",
 
-                    review: result.rows[0] ?? null,
+          review: result.rows[0] ?? null,
 
-                    can_review: eligible
-                }
-            };
+          can_review: eligible
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -3785,72 +4245,72 @@ export async function getMyCourseReview(req, res) {
 
 export async function getCourseReviews(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            const rating = req.query?.rating;
+      const rating = req.query?.rating;
 
-            // Validate optional rating filter
+      // Validate optional rating filter
 
-            if (
-                rating !== undefined &&
-                (
-                    typeof rating !== "string" ||
-                    !/^[1-5]$/.test(rating)
-                )
-            ) {
+      if (
+        rating !== undefined &&
+        (
+          typeof rating !== "string" ||
+          !/^[1-5]$/.test(rating)
+        )
+      ) {
 
-                throw engagementError(
-                    400,
-                    "Invalid rating filter"
-                );
-            }
+        throw engagementError(
+          400,
+          "Invalid rating filter"
+        );
+      }
 
-            // Default sorting
+      // Default sorting
 
-            const sort = req.query?.sort ?? "latest";
+      const sort = req.query?.sort ?? "latest";
 
-            // Allowlisted sorting options
+      // Allowlisted sorting options
 
-            const orders = new Map([
+      const orders = new Map([
 
-                [
-                    "latest",
-                    "cr.created_at DESC, cr.review_id DESC"
-                ],
+        [
+          "latest",
+          "cr.created_at DESC, cr.review_id DESC"
+        ],
 
-                [
-                    "oldest",
-                    "cr.created_at ASC, cr.review_id ASC"
-                ],
+        [
+          "oldest",
+          "cr.created_at ASC, cr.review_id ASC"
+        ],
 
-                [
-                    "highest",
-                    "cr.rating DESC, cr.review_id DESC"
-                ],
+        [
+          "highest",
+          "cr.rating DESC, cr.review_id DESC"
+        ],
 
-                [
-                    "lowest",
-                    "cr.rating ASC, cr.review_id DESC"
-                ]
-            ]);
+        [
+          "lowest",
+          "cr.rating ASC, cr.review_id DESC"
+        ]
+      ]);
 
-            // Validate sorting parameter
+      // Validate sorting parameter
 
-            if (!orders.has(sort)) {
+      if (!orders.has(sort)) {
 
-                throw engagementError(
-                    400,
-                    "Invalid review sort"
-                );
-            }
+        throw engagementError(
+          400,
+          "Invalid review sort"
+        );
+      }
 
-            // Fetch all active written reviews
+      // Fetch all active written reviews
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 SELECT
                     cr.review_id,
                     cr.course_id,
@@ -3884,38 +4344,38 @@ export async function getCourseReviews(req, res) {
 
                 ORDER BY ${orders.get(sort)}
                 `,
-                [
-                    ...engagementScope(ctx),
-                    rating ?? null
-                ]
-            );
+        [
+          ...engagementScope(ctx),
+          rating ?? null
+        ]
+      );
 
-            // Add review-level permissions
+      // Add review-level permissions
 
-            const reviews = result.rows.map(row => ({
+      const reviews = result.rows.map(row => ({
 
-                ...row,
+        ...row,
 
-                can_edit: engagementOwner(ctx, row),
+        can_edit: engagementOwner(ctx, row),
 
-                can_delete:
-                    engagementOwner(ctx, row) ||
-                    ctx.canModerate
-            }));
+        can_delete:
+          engagementOwner(ctx, row) ||
+          ctx.canModerate
+      }));
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Reviews fetched successfully",
+          message: "Reviews fetched successfully",
 
-                    total_reviews: reviews.length,
+          total_reviews: reviews.length,
 
-                    reviews
-                }
-            };
+          reviews
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -3926,15 +4386,15 @@ export async function getCourseReviews(req, res) {
 
 export async function deleteMyCourseReview(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            // Soft-delete logged-in user's rating and review
+      // Soft-delete logged-in user's rating and review
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 UPDATE course_reviews cr
 
                 SET
@@ -3951,31 +4411,31 @@ export async function deleteMyCourseReview(req, res) {
 
                 RETURNING cr.review_id
                 `,
-                [
-                    ...engagementScope(ctx),
-                    ctx.userId
-                ]
-            );
+        [
+          ...engagementScope(ctx),
+          ctx.userId
+        ]
+      );
 
-            // Validate review existence
+      // Validate review existence
 
-            if (!result.rowCount) {
+      if (!result.rowCount) {
 
-                throw engagementError(
-                    404,
-                    "Review not found"
-                );
-            }
+        throw engagementError(
+          404,
+          "Review not found"
+        );
+      }
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Rating and review deleted successfully"
-                }
-            };
+          message: "Rating and review deleted successfully"
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -3986,16 +4446,16 @@ export async function deleteMyCourseReview(req, res) {
 
 export async function getCourseRatingSummary(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            // Calculate average rating, total ratings,
-            // total written reviews and rating distribution
+      // Calculate average rating, total ratings,
+      // total written reviews and rating distribution
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 SELECT
 
                     ROUND(
@@ -4037,47 +4497,47 @@ export async function getCourseRatingSummary(req, res) {
 
                   AND cr.deleted_at IS NULL
                 `,
-                engagementScope(ctx)
-            );
+        engagementScope(ctx)
+      );
 
-            const r = result.rows[0];
+      const r = result.rows[0];
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Rating summary fetched successfully",
+          message: "Rating summary fetched successfully",
 
-                    data: {
+          data: {
 
-                        course_id: ctx.courseId,
+            course_id: ctx.courseId,
 
-                        average_rating:
-                            r.average_rating === null
-                                ? null
-                                : Number(r.average_rating),
+            average_rating:
+              r.average_rating === null
+                ? null
+                : Number(r.average_rating),
 
-                        total_ratings: r.total_ratings,
+            total_ratings: r.total_ratings,
 
-                        total_reviews: r.total_reviews,
+            total_reviews: r.total_reviews,
 
-                        rating_distribution: {
+            rating_distribution: {
 
-                            "1": r.rating_1,
+              "1": r.rating_1,
 
-                            "2": r.rating_2,
+              "2": r.rating_2,
 
-                            "3": r.rating_3,
+              "3": r.rating_3,
 
-                            "4": r.rating_4,
+              "4": r.rating_4,
 
-                            "5": r.rating_5
-                        }
-                    }
-                }
-            };
+              "5": r.rating_5
+            }
+          }
         }
-    );
+      };
+    }
+  );
 }
 
 
@@ -4088,32 +4548,32 @@ export async function getCourseRatingSummary(req, res) {
 
 export async function moderateCourseReview(req, res) {
 
-    return runCourseEngagement(
-        req,
-        res,
-        async (client, ctx) => {
+  return runCourseEngagement(
+    req,
+    res,
+    async (client, ctx) => {
 
-            // Only authorized administrators can moderate reviews
+      // Only authorized administrators can moderate reviews
 
-            if (!ctx.canModerate) {
+      if (!ctx.canModerate) {
 
-                throw engagementError(
-                    403,
-                    "Moderator access required"
-                );
-            }
+        throw engagementError(
+          403,
+          "Moderator access required"
+        );
+      }
 
-            // Validate review ID
+      // Validate review ID
 
-            const reviewId = engagementId(
-                req.params.reviewId,
-                "review ID"
-            );
+      const reviewId = engagementId(
+        req.params.reviewId,
+        "review ID"
+      );
 
-            // Soft-delete review within authorized scope
+      // Soft-delete review within authorized scope
 
-            const result = await client.query(
-                `
+      const result = await client.query(
+        `
                 UPDATE course_reviews cr
 
                 SET
@@ -4130,30 +4590,30 @@ export async function moderateCourseReview(req, res) {
 
                 RETURNING cr.review_id
                 `,
-                [
-                    ...engagementScope(ctx),
-                    reviewId,
-                    ctx.userId
-                ]
-            );
+        [
+          ...engagementScope(ctx),
+          reviewId,
+          ctx.userId
+        ]
+      );
 
-            // Validate review existence
+      // Validate review existence
 
-            if (!result.rowCount) {
+      if (!result.rowCount) {
 
-                throw engagementError(
-                    404,
-                    "Review not found"
-                );
-            }
+        throw engagementError(
+          404,
+          "Review not found"
+        );
+      }
 
-            return {
+      return {
 
-                body: {
+        body: {
 
-                    message: "Review removed successfully"
-                }
-            };
+          message: "Review removed successfully"
         }
-    );
+      };
+    }
+  );
 }
