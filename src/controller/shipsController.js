@@ -466,7 +466,7 @@ export const getShipOptions = async (req, res) => {
         s.company_id,
         c.company_name
       FROM ships s
-      LEFT JOIN companies c
+      LEFT JOIN company c
         ON c.company_id = s.company_id
       ${whereSql}
       ORDER BY s.ship_name ASC
