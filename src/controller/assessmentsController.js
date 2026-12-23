@@ -3316,119 +3316,350 @@ export const createAssessmentFromExcel = async (req, res) => {
 // ================= BULK ASSIGN ASSESSMENT =================
 
 export const assignAssessmentBulk = async (req, res) => {
-  const client = await db.connect();
 
-  try {
-    const { assessmentId } = req.params;
-    const { company_id: bodyCompanyId, ship_ids = [], due_date } = req.body;
+  const { assessmentId } = req.params;
 
-    const currentUserId = getUserId(req);
-    const roleId = getRoleId(req);
+  const {
+    company_id: bodyCompanyId,
+    ship_ids = []
+  } = req.body;
 
-    // 1. STRICT ROLE CHECK: Sub-admins (3) and Users (4) cannot assign
-    if (roleId === 3 || roleId === 4) {
+  const currentUserId = getUserId(req);
+  const roleId = getRoleId(req);
+
+  // =====================================================
+  // 1. AUTHORIZATION
+  // =====================================================
+
+  if (![1, 2].includes(roleId)) {
+    return res.status(403).json({
+      success: false,
+      message: "You do not have permission to assign assessments.",
+    });
+  }
+
+  if (!currentUserId) {
+    return res.status(401).json({
+      success: false,
+      message: "Unauthorized",
+    });
+  }
+
+  // =====================================================
+  // 2. VALIDATE SELECTED SHIPS
+  // =====================================================
+
+  if (!Array.isArray(ship_ids) || ship_ids.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Please select at least one ship.",
+    });
+  }
+
+  if (
+    ship_ids.some((id) =>
+      !["number", "string"].includes(typeof id) ||
+      !Number.isSafeInteger(Number(id)) ||
+      Number(id) <= 0 ||
+      Number(id) > 2147483647
+    )
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid ship IDs provided.",
+    });
+  }
+
+  const validShipIds = [
+    ...new Set(ship_ids.map(Number)),
+  ];
+
+  // =====================================================
+  // 3. DETERMINE COMPANY SCOPE
+  // =====================================================
+
+  let targetCompanyId = bodyCompanyId || null;
+
+  // Admin is restricted to own company
+  if (roleId === 2) {
+
+    if (!req.user.company_id) {
       return res.status(403).json({
         success: false,
-        message: "You do not have permission to assign assessments.",
+        message: "Company access required.",
       });
     }
 
+    targetCompanyId = req.user.company_id;
+  }
+
+  const client = await db.connect();
+
+  try {
+
     await client.query("BEGIN");
 
-    // 2. Verify Assigner access
-    const allowed = await checkAssessmentScope(req, assessmentId, client, { includeGlobal: true });
+    // =====================================================
+    // 4. VERIFY ASSESSMENT ACCESS
+    // =====================================================
+
+    const allowed = await checkAssessmentScope(
+      req,
+      assessmentId,
+      client,
+      { includeGlobal: true }
+    );
+
     if (!allowed) {
-      throw new Error("Assessment not found or you do not have permission to access it");
+
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        success: false,
+        message: "Assessment not found or access denied.",
+      });
     }
 
-    // 3. DETERMINE TARGET SCOPE
-    let targetCompanyId = bodyCompanyId || null;
+    // =====================================================
+    // 5. FETCH ASSESSMENT SCOPE
+    // =====================================================
 
-    if (roleId === 2) {
-      // Admins are STRICTLY locked to their own company
-      targetCompanyId = req.user.company_id;
+    const assessmentResult = await client.query(
+      `
+      SELECT
+        assessment_id,
+        company_id,
+        ship_id
+      FROM assessments
+      WHERE assessment_id = $1
+        AND is_deleted = false
+      FOR SHARE
+      `,
+      [assessmentId]
+    );
+
+    if (!assessmentResult.rowCount) {
+
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        success: false,
+        message: "Assessment not found.",
+      });
     }
 
-    // 4. BUILD THE USER QUERY
-    const userParams = [];
+    const assessment = assessmentResult.rows[0];
+
+    // =====================================================
+    // 6. VALIDATE SHIP ACCESS
+    // =====================================================
+
+    const shipParams = [validShipIds];
+
+    let shipQuery = `
+      SELECT
+        ship_id,
+        company_id
+      FROM ships
+      WHERE ship_id = ANY($1::int[])
+    `;
+
+    // Restrict Admin to own company
+    if (targetCompanyId) {
+
+      shipParams.push(targetCompanyId);
+
+      shipQuery += `
+        AND company_id = $${shipParams.length}
+      `;
+    }
+
+    shipQuery += ` FOR SHARE`;
+
+    const shipResult = await client.query(
+      shipQuery,
+      shipParams
+    );
+
+    if (shipResult.rowCount !== validShipIds.length) {
+
+      await client.query("ROLLBACK");
+
+      return res.status(403).json({
+        success: false,
+        message: "One or more selected ships are invalid or outside your company.",
+      });
+    }
+
+    // Company-specific assessment cannot be assigned
+    // to ships belonging to another company
+
+    if (
+      assessment.company_id &&
+      shipResult.rows.some(
+        (ship) =>
+          String(ship.company_id) !==
+          String(assessment.company_id)
+      )
+    ) {
+
+      await client.query("ROLLBACK");
+
+      return res.status(403).json({
+        success: false,
+        message: "This assessment belongs to a different company.",
+      });
+    }
+
+    // Ship-specific assessment cannot be assigned
+    // to a different ship
+
+    if (
+      assessment.ship_id != null &&
+      validShipIds.some(
+        (shipId) => shipId !== Number(assessment.ship_id)
+      )
+    ) {
+
+      await client.query("ROLLBACK");
+
+      return res.status(403).json({
+        success: false,
+        message: "This assessment is restricted to a specific ship.",
+      });
+    }
+
+    // =====================================================
+    // 7. FETCH USERS FROM SELECTED SHIPS
+    // =====================================================
+
+    const userParams = [validShipIds];
+
     let userQuery = `
-      SELECT user_id, company_id, ship_id 
-      FROM users 
-      WHERE 1=1
-      AND role_id NOT IN (1, 2)     -- <-- EXCLUDE SUPERADMINS & ADMINS
-      AND company_id IS NOT NULL    -- <-- DB CRASH PREVENTION
+      SELECT
+        u.user_id,
+        u.company_id,
+        u.ship_id
+      FROM users u
+      JOIN ships s
+        ON s.ship_id = u.ship_id
+        AND s.company_id = u.company_id
+      WHERE u.ship_id = ANY($1::int[])
+        AND u.role_id NOT IN (1, 2)
+        AND u.company_id IS NOT NULL
     `;
 
     if (targetCompanyId) {
+
       userParams.push(targetCompanyId);
-      userQuery += ` AND company_id = $${userParams.length}`;
+
+      userQuery += `
+        AND u.company_id = $${userParams.length}
+      `;
     }
 
-    // <--  MULTIPLE SHIPS LOGIC -->
-    if (Array.isArray(ship_ids) && ship_ids.length > 0) {
-      userParams.push(ship_ids);
-      // ANY() allows Postgres to check if the user's ship_id is inside our array!
-      userQuery += ` AND ship_id = ANY($${userParams.length}::int[])`;
-    }
+    const crewResult = await client.query(
+      userQuery,
+      userParams
+    );
 
-    // 5. Fetch Target Users
-    const crewResult = await client.query(userQuery, userParams);
     const crewMembers = crewResult.rows;
 
     if (crewMembers.length === 0) {
-      throw new Error("No active users found matching this criteria.");
+
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        success: false,
+        message: "No eligible users found on the selected ships.",
+      });
     }
 
-    // 6. PREPARE BULK INSERT
+    // =====================================================
+    // 8. BULK INSERT ASSIGNMENTS
+    // =====================================================
+
     const values = [];
     const params = [];
+
     let paramIndex = 1;
 
     for (const crew of crewMembers) {
-      params.push(assessmentId, crew.user_id, currentUserId, crew.company_id, crew.ship_id);
 
-      if (due_date) {
-        params.push(due_date);
-        values.push(`($${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++})`);
-      } else {
-        values.push(`($${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++}, $${paramIndex++})`);
-      }
+      params.push(
+        assessmentId,
+        crew.user_id,
+        currentUserId,
+        crew.company_id,
+        crew.ship_id
+      );
+
+      values.push(`
+        (
+          $${paramIndex++},
+          $${paramIndex++},
+          $${paramIndex++},
+          $${paramIndex++},
+          $${paramIndex++}
+        )
+      `);
     }
 
-    // 7. EXECUTE BULK INSERT
     const insertQuery = `
       INSERT INTO assessment_assignments (
-        assessment_id, user_id, assigned_by, company_id, ship_id ${due_date ? ', due_date' : ''}
+        assessment_id,
+        user_id,
+        assigned_by,
+        company_id,
+        ship_id
       )
       VALUES ${values.join(",")}
-      ON CONFLICT (assessment_id, user_id) DO NOTHING
+      ON CONFLICT (assessment_id, user_id)
+      DO NOTHING
       RETURNING assignment_id;
     `;
 
-    const insertResult = await client.query(insertQuery, params);
+    const insertResult = await client.query(
+      insertQuery,
+      params
+    );
+
     const newlyAssignedCount = insertResult.rowCount;
 
     await client.query("COMMIT");
+
+    // =====================================================
+    // 9. RESPONSE
+    // =====================================================
 
     return res.status(201).json({
       success: true,
       message: `Assessment successfully assigned to ${newlyAssignedCount} user(s).`,
       meta: {
+        ships_processed: validShipIds.length,
         total_users_in_target: crewMembers.length,
         new_assignments: newlyAssignedCount,
-        skipped_duplicates: crewMembers.length - newlyAssignedCount
-      }
+        skipped_duplicates:
+          crewMembers.length - newlyAssignedCount,
+      },
     });
 
   } catch (error) {
+
     await client.query("ROLLBACK");
-    console.error("Bulk assign assessment error:", error);
+
+    console.error(
+      "Bulk assign assessment error:",
+      error
+    );
 
     return res.status(500).json({
       success: false,
-      message: error.message || "Failed to assign assessment",
+      message: "Failed to assign assessment",
     });
+
   } finally {
+
     client.release();
   }
 };

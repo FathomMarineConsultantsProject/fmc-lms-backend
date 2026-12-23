@@ -85,7 +85,11 @@ router.get("/:assessmentId", getAssessmentById);
 router.put("/:assessmentId", allowRoles(1, 2, 3), updateAssessment);
 router.put("/:assessmentId/questions", allowRoles(1, 2, 3), updateAssessmentQuestions);
 router.put("/questions/:questionId/options", allowRoles(1, 2, 3), updateQuestionOptions);
-router.post("/:assessmentId/assign-bulk", assignAssessmentBulk);
+router.post(
+  "/:assessmentId/assign-bulk",
+  allowRoles(1, 2),
+  assignAssessmentBulk
+);
 router.delete("/:assessmentId", allowRoles(1, 2, 3), deleteAssessment);
 router.delete("/questions/:questionId", allowRoles(1, 2, 3), deleteQuestion);
 router.delete("/options/:optionId", allowRoles(1, 2, 3), deleteOption);
