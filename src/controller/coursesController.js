@@ -3590,7 +3590,236 @@ export async function assignCourseToShips(req, res) {
   }
 }
 
+// ============================================================
+// ASSIGN COURSE TO MULTIPLE COMPANIES
+// ============================================================
 
+export async function assignCourseToCompanies(req, res) {
+  const client = await db.connect();
+
+  try {
+    const roleId = getRoleId(req);
+    const assignerId = getAuthUserId(req);
+    const courseId = Number(req.params.courseId);
+    const { companyIds } = req.body;
+
+    // 1. Authorization
+    if (![1, 2].includes(roleId)) {
+      return res.status(403).json({
+        message: "You do not have permission to assign courses to companies.",
+      });
+    }
+
+    if (!assignerId) {
+      return res.status(401).json({
+        message: "Unauthorized",
+      });
+    }
+
+    // 2. Validate course ID
+    if (!Number.isSafeInteger(courseId) || courseId <= 0) {
+      return res.status(400).json({
+        message: "Invalid course ID",
+      });
+    }
+
+    // 3. Validate company IDs
+    if (!Array.isArray(companyIds) || companyIds.length === 0) {
+      return res.status(400).json({
+        message: "companyIds must be a non-empty array",
+      });
+    }
+
+    const uuidRegex =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    if (
+      companyIds.some(
+        (id) =>
+          typeof id !== "string" ||
+          !uuidRegex.test(id.trim())
+      )
+    ) {
+      return res.status(400).json({
+        message: "Invalid company ID provided",
+      });
+    }
+
+    const validCompanyIds = [
+      ...new Set(
+        companyIds.map((id) => id.trim().toLowerCase())
+      ),
+    ];
+
+    // 4. Admin can assign courses only to their own company
+    if (roleId === 2) {
+      const adminCompanyId = String(
+        req.user.company_id || ""
+      ).toLowerCase();
+
+      if (
+        validCompanyIds.some((id) => id !== adminCompanyId)
+      ) {
+        return res.status(403).json({
+          message: "You can only assign courses to your own company",
+        });
+      }
+    }
+
+    await client.query("BEGIN");
+
+    // 5. Check course scope
+    const allowed = await checkCourseScope(
+      req,
+      courseId,
+      client,
+      { includeGlobal: true }
+    );
+
+    if (!allowed) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        message: "Course not found or access denied",
+      });
+    }
+
+    // 6. Fetch course information
+    const courseResult = await client.query(
+      `
+      SELECT
+        id,
+        company_id,
+        ship_id
+      FROM courses
+      WHERE id = $1
+        AND deleted_at IS NULL
+      FOR UPDATE
+      `,
+      [courseId]
+    );
+
+    if (!courseResult.rowCount) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        message: "Course not found",
+      });
+    }
+
+    const course = courseResult.rows[0];
+
+    // Company-specific courses cannot be assigned
+    // to another company
+    if (
+      course.company_id &&
+      validCompanyIds.some(
+        (id) =>
+          id !== String(course.company_id).toLowerCase()
+      )
+    ) {
+      await client.query("ROLLBACK");
+
+      return res.status(403).json({
+        message: "This course belongs to a different company",
+      });
+    }
+
+    // Ship-specific courses cannot be assigned
+    // to an entire company
+    if (course.ship_id != null) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        message: "Ship-specific courses cannot be assigned company-wide",
+      });
+    }
+
+    // 7. Fetch users belonging to selected companies
+    const usersResult = await client.query(
+      `
+      SELECT user_id
+      FROM users
+      WHERE company_id = ANY($1::uuid[])
+        AND role_id IN (2, 3, 4)
+      `,
+      [validCompanyIds]
+    );
+
+    const validUserIds = usersResult.rows.map(
+      (row) => row.user_id
+    );
+
+    if (validUserIds.length === 0) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        message: "No users found in the selected companies",
+      });
+    }
+
+    // 8. Assign course to users
+    // New users: create enrollment
+    // Existing self-enrolled users: update assigned = true
+    // Already assigned users: skip
+    const assignmentResult = await client.query(
+      `
+      INSERT INTO course_enrollments (
+        user_id,
+        course_id,
+        enrolled_by,
+        assigned,
+        status,
+        enrolled_at,
+        updated_at
+      )
+      SELECT
+        target.user_id,
+        $1,
+        $2,
+        true,
+        'enrolled',
+        NOW(),
+        NOW()
+      FROM UNNEST($3::int[]) AS target(user_id)
+
+      ON CONFLICT (user_id, course_id)
+      DO UPDATE SET
+        assigned = true,
+        updated_at = NOW()
+      WHERE course_enrollments.assigned IS NOT TRUE
+
+      RETURNING user_id
+      `,
+      [courseId, assignerId, validUserIds]
+    );
+
+    await client.query("COMMIT");
+
+    // 9. Send response
+    return res.status(201).json({
+      message: "Course successfully assigned to selected companies",
+      course_id: courseId,
+      companies_processed: validCompanyIds.length,
+      total_users_targeted: validUserIds.length,
+      assigned_count: assignmentResult.rowCount,
+      skipped_count:
+        validUserIds.length - assignmentResult.rowCount,
+    });
+
+  } catch (error) {
+    await client.query("ROLLBACK");
+
+    console.error("assignCourseToCompanies error:", error);
+
+    return res.status(500).json({
+      message: "Failed to assign course to companies",
+    });
+
+  } finally {
+    client.release();
+  }
+}
 // ============================================================
 // COURSE COMMENTS
 // ============================================================
