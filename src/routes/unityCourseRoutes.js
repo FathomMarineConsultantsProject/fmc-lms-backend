@@ -10,7 +10,9 @@ import { requireAuth } from '../middleware/requireAuth.js';
 import {
   trackUnityCourseProgress,
   getUnityCourseProgress,
-  getUnifiedActivity
+  getUnifiedActivity,
+  trackUnityCourseOutcome,
+  getUnityCourseOutcomes,
 } from '../controller/unityCourseController.js';
 
 const router = express.Router();
