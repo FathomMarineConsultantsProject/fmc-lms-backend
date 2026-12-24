@@ -1564,7 +1564,7 @@ export const trackUnityCourseOutcome = async (req, res) => {
     if (!requireUnityCourseKey(req, res)) return;
 
     const {
-      user_id,
+      username,
       app_name,
       attempt_id,
       is_training_completed,
@@ -1579,12 +1579,11 @@ export const trackUnityCourseOutcome = async (req, res) => {
     // =========================================================
 
     if (
-      !Number.isInteger(user_id) ||
-      user_id <= 0 ||
-      user_id > 2147483647
+      typeof username !== 'string' ||
+      !username.trim()
     ) {
       return res.status(400).json({
-        error: 'Valid user_id is required'
+        error: 'Valid username is required'
       });
     }
 
@@ -1719,16 +1718,18 @@ export const trackUnityCourseOutcome = async (req, res) => {
     }
 
     // =========================================================
-    // 6. CHECK USER EXISTS
+    // 6. FIND USER USING USERNAME
     // =========================================================
 
     const userResult = await db.query(
       `
-      SELECT user_id
+      SELECT 
+        user_id,
+        username
       FROM users
-      WHERE user_id = $1
+      WHERE username = $1
       `,
-      [user_id]
+      [username.trim()]
     );
 
     if (userResult.rows.length === 0) {
@@ -1736,6 +1737,15 @@ export const trackUnityCourseOutcome = async (req, res) => {
         error: 'User not found'
       });
     }
+
+    if (userResult.rows.length > 1) {
+      return res.status(409).json({
+        error: 'Multiple users found with this username'
+      });
+    }
+
+    // Retrieve user_id from the matched user
+    const user_id = userResult.rows[0].user_id;
 
     // Normalize score to match NUMERIC(5,2)
     const normalizedScore =
