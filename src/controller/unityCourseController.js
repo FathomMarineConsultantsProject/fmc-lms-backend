@@ -1538,3 +1538,638 @@ export const getUnifiedActivity = async (req, res) => {
     });
   }
 };
+
+/**
+ * POST /unity-courses/outcomes/track
+ *
+ * Inserts a new Unity course outcome.
+ *
+ * Every new attempt creates a new record.
+ * Existing records are never updated.
+ */
+
+export const trackUnityCourseOutcome = async (req, res) => {
+  try {
+    // Ensure Unity API key is configured
+    if (
+      !process.env.UNITY_COURSE_API_KEY &&
+      !process.env.ACTIVITY_API_KEY
+    ) {
+      return res.status(503).json({
+        error: 'Unity API key is not configured'
+      });
+    }
+
+    // Reuse existing Unity API key validation
+    if (!requireUnityCourseKey(req, res)) return;
+
+    const {
+      user_id,
+      app_name,
+      attempt_id,
+      is_training_completed,
+      is_assessment_passed = null,
+      assessment_score = null,
+      is_certificate_generated,
+      completed_at
+    } = req.body || {};
+
+    // =========================================================
+    // 1. VALIDATE REQUIRED FIELDS
+    // =========================================================
+
+    if (
+      !Number.isInteger(user_id) ||
+      user_id <= 0 ||
+      user_id > 2147483647
+    ) {
+      return res.status(400).json({
+        error: 'Valid user_id is required'
+      });
+    }
+
+    if (
+      typeof app_name !== 'string' ||
+      !app_name.trim() ||
+      app_name.trim().length > 255
+    ) {
+      return res.status(400).json({
+        error: 'Valid app_name is required'
+      });
+    }
+
+    const uuidRegex =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    if (
+      typeof attempt_id !== 'string' ||
+      !uuidRegex.test(attempt_id)
+    ) {
+      return res.status(400).json({
+        error: 'Valid UUID attempt_id is required'
+      });
+    }
+
+    // =========================================================
+    // 2. VALIDATE TRAINING AND ASSESSMENT STATUS
+    // =========================================================
+
+    if (typeof is_training_completed !== 'boolean') {
+      return res.status(400).json({
+        error: 'is_training_completed must be a boolean'
+      });
+    }
+
+    if (
+      is_assessment_passed !== null &&
+      typeof is_assessment_passed !== 'boolean'
+    ) {
+      return res.status(400).json({
+        error: 'is_assessment_passed must be true, false or null'
+      });
+    }
+
+    if (typeof is_certificate_generated !== 'boolean') {
+      return res.status(400).json({
+        error: 'is_certificate_generated must be a boolean'
+      });
+    }
+
+    // =========================================================
+    // 3. VALIDATE ASSESSMENT SCORE
+    // =========================================================
+
+    if (
+      assessment_score !== null &&
+      (
+        typeof assessment_score !== 'number' ||
+        !Number.isFinite(assessment_score) ||
+        assessment_score < 0 ||
+        assessment_score > 100
+      )
+    ) {
+      return res.status(400).json({
+        error: 'assessment_score must be between 0 and 100'
+      });
+    }
+
+    if (
+      is_assessment_passed === null &&
+      assessment_score !== null
+    ) {
+      return res.status(400).json({
+        error: 'Assessment score requires an assessment result'
+      });
+    }
+
+    if (
+      is_assessment_passed !== null &&
+      assessment_score === null
+    ) {
+      return res.status(400).json({
+        error: 'assessment_score is required when assessment is attempted'
+      });
+    }
+
+    // =========================================================
+    // 4. VALIDATE BUSINESS RULES
+    // =========================================================
+
+    if (
+      is_assessment_passed === true &&
+      !is_training_completed
+    ) {
+      return res.status(400).json({
+        error: 'Training must be completed before passing assessment'
+      });
+    }
+
+    if (
+      is_certificate_generated &&
+      (
+        !is_training_completed ||
+        is_assessment_passed !== true
+      )
+    ) {
+      return res.status(400).json({
+        error: 'Certificate requires completed training and passed assessment'
+      });
+    }
+
+    // =========================================================
+    // 5. VALIDATE TIMESTAMP
+    // =========================================================
+
+    if (
+      typeof completed_at !== 'string' ||
+      !completed_at.includes('T') ||
+      !/(Z|[+-]\d{2}:\d{2})$/i.test(completed_at)
+    ) {
+      return res.status(400).json({
+        error: 'completed_at must be an ISO timestamp with timezone'
+      });
+    }
+
+    const completedAt = new Date(completed_at);
+
+    if (Number.isNaN(completedAt.getTime())) {
+      return res.status(400).json({
+        error: 'Invalid completed_at timestamp'
+      });
+    }
+
+    // =========================================================
+    // 6. CHECK USER EXISTS
+    // =========================================================
+
+    const userResult = await db.query(
+      `
+      SELECT user_id
+      FROM users
+      WHERE user_id = $1
+      `,
+      [user_id]
+    );
+
+    if (userResult.rows.length === 0) {
+      return res.status(404).json({
+        error: 'User not found'
+      });
+    }
+
+    // Normalize score to match NUMERIC(5,2)
+    const normalizedScore =
+      assessment_score === null
+        ? null
+        : Number(assessment_score.toFixed(2));
+
+    const values = [
+      user_id,
+      app_name.trim(),
+      attempt_id,
+      is_training_completed,
+      is_assessment_passed,
+      normalizedScore,
+      is_certificate_generated,
+      completedAt.toISOString()
+    ];
+
+    // =========================================================
+    // 7. INSERT NEW OUTCOME
+    // =========================================================
+
+    const result = await db.query(
+      `
+      INSERT INTO unity_course_outcomes (
+        user_id,
+        app_name,
+        attempt_id,
+        is_training_completed,
+        is_assessment_passed,
+        assessment_score,
+        is_certificate_generated,
+        completed_at
+      )
+      VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8
+      )
+      ON CONFLICT (attempt_id) DO NOTHING
+      RETURNING *
+      `,
+      values
+    );
+
+    // =========================================================
+    // 8. HANDLE DUPLICATE SUBMISSIONS
+    // =========================================================
+
+    if (result.rows.length === 0) {
+      const existing = await db.query(
+        `
+        SELECT *
+        FROM unity_course_outcomes
+        WHERE user_id = $1
+          AND app_name = $2
+          AND attempt_id = $3
+          AND is_training_completed = $4
+          AND is_assessment_passed IS NOT DISTINCT FROM $5::boolean
+          AND assessment_score IS NOT DISTINCT FROM $6::numeric
+          AND is_certificate_generated = $7
+          AND completed_at = $8::timestamptz
+        `,
+        values
+      );
+
+      // Identical outcome submitted again
+      if (existing.rows.length > 0) {
+        return res.status(200).json({
+          success: true,
+          duplicate: true,
+          message: 'Outcome already recorded',
+          data: existing.rows[0]
+        });
+      }
+
+      // Same attempt ID with different outcome data
+      return res.status(409).json({
+        success: false,
+        error: 'Attempt ID already exists with different outcome data'
+      });
+    }
+
+    // =========================================================
+    // 9. SUCCESS RESPONSE
+    // =========================================================
+
+    return res.status(201).json({
+      success: true,
+      message: 'Unity course outcome recorded successfully',
+      data: result.rows[0]
+    });
+
+  } catch (error) {
+    console.error('Error tracking Unity course outcome:', error);
+
+    if (error.code === '23503') {
+      return res.status(404).json({
+        success: false,
+        error: 'User not found'
+      });
+    }
+
+    return res.status(500).json({
+      success: false,
+      error: 'Failed to record Unity course outcome'
+    });
+  }
+};
+
+
+/**
+ * GET /unity-courses/outcomes
+ *
+ * Returns Unity course outcomes with user details.
+ *
+ * Supports filters:
+ * - user_id
+ * - company_id
+ * - ship_id
+ * - rank
+ * - app_name
+ * - is_training_completed
+ * - is_assessment_passed
+ * - is_certificate_generated
+ * - from
+ * - to
+ * - search
+ */
+
+export const getUnityCourseOutcomes = async (req, res) => {
+  try {
+    const {
+      app_name,
+      rank,
+      is_training_completed,
+      is_assessment_passed,
+      is_certificate_generated,
+      from,
+      to,
+      search,
+      page = 1,
+      limit = 50
+    } = req.query;
+
+    const filters = [];
+    const values = [];
+
+    // =========================================================
+    // 1. ROLE-BASED ACCESS CONTROL
+    // =========================================================
+
+    addUserScopeFilters(req, filters, values, 'u');
+
+    // =========================================================
+    // 2. APPLICATION AND RANK FILTERS
+    // =========================================================
+
+    addFilter(
+      filters,
+      values,
+      'uco.app_name ILIKE ?',
+      app_name
+    );
+
+    addFilter(
+      filters,
+      values,
+      'u.rank ILIKE ?',
+      rank
+    );
+
+    // =========================================================
+    // 3. BOOLEAN FILTERS
+    // =========================================================
+
+    const statusFilters = [
+      {
+        column: 'uco.is_training_completed',
+        value: is_training_completed,
+        name: 'is_training_completed'
+      },
+      {
+        column: 'uco.is_assessment_passed',
+        value: is_assessment_passed,
+        name: 'is_assessment_passed'
+      },
+      {
+        column: 'uco.is_certificate_generated',
+        value: is_certificate_generated,
+        name: 'is_certificate_generated'
+      }
+    ];
+
+    for (const filter of statusFilters) {
+      if (filter.value === undefined) continue;
+
+      if (
+        filter.name === 'is_assessment_passed' &&
+        filter.value === 'null'
+      ) {
+        filters.push(`${filter.column} IS NULL`);
+        continue;
+      }
+
+      if (!['true', 'false'].includes(filter.value)) {
+        return res.status(400).json({
+          error: `Invalid value for ${filter.name}`
+        });
+      }
+
+      addFilter(
+        filters,
+        values,
+        `${filter.column} = ?`,
+        filter.value === 'true'
+      );
+    }
+
+    // =========================================================
+    // 4. DATE RANGE FILTERS
+    // =========================================================
+
+    if (from) {
+      if (Number.isNaN(new Date(from).getTime())) {
+        return res.status(400).json({
+          error: 'Invalid from date'
+        });
+      }
+
+      addFilter(
+        filters,
+        values,
+        'uco.completed_at >= ?::timestamptz',
+        from
+      );
+    }
+
+    if (to) {
+      if (Number.isNaN(new Date(to).getTime())) {
+        return res.status(400).json({
+          error: 'Invalid to date'
+        });
+      }
+
+      // Include the complete day for YYYY-MM-DD values
+      if (/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+        addFilter(
+          filters,
+          values,
+          `uco.completed_at < (
+            (?::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'
+          )`,
+          to
+        );
+      } else {
+        addFilter(
+          filters,
+          values,
+          'uco.completed_at <= ?::timestamptz',
+          to
+        );
+      }
+    }
+
+    // =========================================================
+    // 5. SEARCH
+    // =========================================================
+
+    if (typeof search === 'string' && search.trim()) {
+      values.push(`%${search.trim()}%`);
+
+      const index = values.length;
+
+      filters.push(`
+        (
+          u.full_name ILIKE $${index}
+          OR u.username ILIKE $${index}
+          OR u.seafarer_id::text ILIKE $${index}
+          OR uco.app_name ILIKE $${index}
+          OR c.company_name ILIKE $${index}
+          OR s.ship_name ILIKE $${index}
+        )
+      `);
+    }
+
+    // =========================================================
+    // 6. BUILD WHERE CONDITION
+    // =========================================================
+
+    const whereClause = filters.length
+      ? `WHERE ${filters.join(' AND ')}`
+      : '';
+
+    // =========================================================
+    // 7. PAGINATION
+    // =========================================================
+
+    const pageNumber = Number(page);
+    const limitNumber = Number(limit);
+
+    if (
+      !Number.isSafeInteger(pageNumber) ||
+      pageNumber < 1 ||
+      !Number.isSafeInteger(limitNumber) ||
+      limitNumber < 1 ||
+      limitNumber > 500
+    ) {
+      return res.status(400).json({
+        error: 'Invalid pagination parameters'
+      });
+    }
+
+    const offset = (pageNumber - 1) * limitNumber;
+
+    if (!Number.isSafeInteger(offset)) {
+      return res.status(400).json({
+        error: 'Invalid pagination offset'
+      });
+    }
+
+    // =========================================================
+    // 8. COMMON JOINS
+    // =========================================================
+
+    const joins = `
+      FROM unity_course_outcomes uco
+
+      JOIN users u
+        ON u.user_id = uco.user_id
+
+      LEFT JOIN company c
+        ON c.company_id = u.company_id
+
+      LEFT JOIN ships s
+        ON s.ship_id = u.ship_id
+    `;
+
+    // =========================================================
+    // 9. TOTAL RECORDS
+    // =========================================================
+
+    const countResult = await db.query(
+      `
+      SELECT COUNT(*) AS total
+      ${joins}
+      ${whereClause}
+      `,
+      values
+    );
+
+    const totalRecords = Number(countResult.rows[0].total);
+
+    // =========================================================
+    // 10. FETCH OUTCOME RECORDS
+    // =========================================================
+
+    const dataValues = [
+      ...values,
+      limitNumber,
+      offset
+    ];
+
+    const result = await db.query(
+      `
+      SELECT
+        uco.id,
+        uco.attempt_id,
+
+        u.user_id,
+        u.username,
+        u.full_name,
+        u.seafarer_id,
+        u.rank,
+
+        u.company_id,
+        c.company_name,
+
+        u.ship_id,
+        s.ship_name,
+
+        uco.app_name,
+        uco.is_training_completed,
+        uco.is_assessment_passed,
+        uco.assessment_score,
+        uco.is_certificate_generated,
+        uco.completed_at,
+        uco.created_at
+
+      ${joins}
+
+      ${whereClause}
+
+      ORDER BY uco.completed_at DESC, uco.id DESC
+
+      LIMIT $${values.length + 1}
+      OFFSET $${values.length + 2}
+      `,
+      dataValues
+    );
+
+    // =========================================================
+    // 11. RETURN RESPONSE
+    // =========================================================
+
+    return res.status(200).json({
+      success: true,
+
+      total_records: totalRecords,
+      total_pages: Math.ceil(totalRecords / limitNumber),
+
+      page: pageNumber,
+      limit: limitNumber,
+
+      data: result.rows.map((row) => ({
+        ...row,
+        assessment_score:
+          row.assessment_score === null
+            ? null
+            : Number(row.assessment_score)
+      }))
+    });
+
+  } catch (error) {
+    console.error('Error fetching Unity course outcomes:', error);
+
+    if (['22P02', '22007', '22008'].includes(error.code)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid filter parameters'
+      });
+    }
+
+    return res.status(500).json({
+      success: false,
+      error: 'Failed to fetch Unity course outcomes'
+    });
+  }
+};
