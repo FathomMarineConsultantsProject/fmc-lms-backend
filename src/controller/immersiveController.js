@@ -17,6 +17,7 @@ export const getAllScenarios = async (req, res) => {
              WHERE deleted_at IS NULL 
              ORDER BY created_at DESC`
         );
+
         res.status(200).json({ scenarios: result.rows });
     } catch (error) {
         console.error('Error fetching scenarios:', error);
@@ -25,70 +26,194 @@ export const getAllScenarios = async (req, res) => {
 };
 
 export const createScenario = async (req, res) => {
-   
     if (!checkAdminAccess(req)) {
-        return res.status(403).json({ error: 'Forbidden: Super Admin or Admin access required.' });
+        return res.status(403).json({
+            error: 'Forbidden: Super Admin or Admin access required.'
+        });
     }
 
-    const { 
-        title, description, difficulty, duration_minutes, 
-        roles_count, weather, time_of_day, learning_objectives 
+    const {
+        title,
+        description,
+        difficulty,
+        duration_minutes,
+        roles_count,
+        weather,
+        time_of_day,
+        learning_objectives,
+        play_store_url = null,
+        app_store_url = null
     } = req.body;
-    
-    const created_by = req.user?.user_id || req.user?.id || null; 
+
+    const created_by = req.user?.user_id || req.user?.id || null;
+
+    // Validate application store URLs
+    if (!isValidStoreUrl(play_store_url, 'play.google.com')) {
+        return res.status(400).json({
+            error: 'Invalid Google Play Store URL'
+        });
+    }
+
+    if (!isValidStoreUrl(app_store_url, 'apps.apple.com')) {
+        return res.status(400).json({
+            error: 'Invalid Apple App Store URL'
+        });
+    }
 
     try {
         const result = await db.query(
-            `INSERT INTO immersive_scenarios 
-            (title, description, difficulty, duration_minutes, roles_count, weather, time_of_day, learning_objectives, created_by) 
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) 
+            `INSERT INTO immersive_scenarios (
+                title,
+                description,
+                difficulty,
+                duration_minutes,
+                roles_count,
+                weather,
+                time_of_day,
+                learning_objectives,
+                created_by,
+                play_store_url,
+                app_store_url
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10, $11
+            )
             RETURNING *`,
             [
-                title, description, difficulty || 'medium', 
-                parseInt(duration_minutes, 10) || 0, 
-                parseInt(roles_count, 10) || 1, 
-                weather, time_of_day, 
-                JSON.stringify(learning_objectives || []), created_by
+                title,
+                description,
+                difficulty || 'medium',
+                parseInt(duration_minutes, 10) || 0,
+                parseInt(roles_count, 10) || 1,
+                weather,
+                time_of_day,
+                JSON.stringify(learning_objectives || []),
+                created_by,
+                play_store_url?.trim() || null,
+                app_store_url?.trim() || null
             ]
         );
-        res.status(201).json({ message: 'Scenario created', scenario: result.rows[0] });
+
+        res.status(201).json({
+            message: 'Scenario created',
+            scenario: result.rows[0]
+        });
     } catch (error) {
         console.error('Error creating scenario:', error);
-        res.status(500).json({ error: 'Failed to create scenario' });
+
+        res.status(500).json({
+            error: 'Failed to create scenario'
+        });
     }
 };
 
 export const updateScenario = async (req, res) => {
-    
     if (!checkAdminAccess(req)) {
-        return res.status(403).json({ error: 'Forbidden: Super Admin or Admin access required.' });
+        return res.status(403).json({
+            error: 'Forbidden: Super Admin or Admin access required.'
+        });
     }
 
     const { id } = req.params;
-    const { title, description, difficulty, duration_minutes, roles_count, weather, time_of_day, learning_objectives } = req.body;
+
+    const {
+        title,
+        description,
+        difficulty,
+        duration_minutes,
+        roles_count,
+        weather,
+        time_of_day,
+        learning_objectives,
+        play_store_url,
+        app_store_url
+    } = req.body;
+
+    // Validate application store URLs
+    if (!isValidStoreUrl(play_store_url, 'play.google.com')) {
+        return res.status(400).json({
+            error: 'Invalid Google Play Store URL'
+        });
+    }
+
+    if (!isValidStoreUrl(app_store_url, 'apps.apple.com')) {
+        return res.status(400).json({
+            error: 'Invalid Apple App Store URL'
+        });
+    }
 
     try {
         const result = await db.query(
-            `UPDATE immersive_scenarios 
-             SET title = COALESCE($1, title), description = COALESCE($2, description), difficulty = COALESCE($3, difficulty), duration_minutes = COALESCE($4, duration_minutes), roles_count = COALESCE($5, roles_count), weather = COALESCE($6, weather), time_of_day = COALESCE($7, time_of_day), learning_objectives = COALESCE($8, learning_objectives), updated_at = CURRENT_TIMESTAMP
-             WHERE id = $9 AND deleted_at IS NULL RETURNING *`,
+            `UPDATE immersive_scenarios
+             SET
+                title = COALESCE($1, title),
+                description = COALESCE($2, description),
+                difficulty = COALESCE($3, difficulty),
+                duration_minutes = COALESCE($4, duration_minutes),
+                roles_count = COALESCE($5, roles_count),
+                weather = COALESCE($6, weather),
+                time_of_day = COALESCE($7, time_of_day),
+                learning_objectives = COALESCE($8, learning_objectives),
+
+                play_store_url = CASE
+                    WHEN $9::boolean THEN $10::text
+                    ELSE play_store_url
+                END,
+
+                app_store_url = CASE
+                    WHEN $11::boolean THEN $12::text
+                    ELSE app_store_url
+                END,
+
+                updated_at = CURRENT_TIMESTAMP
+
+             WHERE id = $13
+               AND deleted_at IS NULL
+
+             RETURNING *`,
             [
-                title, description, difficulty, 
-                duration_minutes ? parseInt(duration_minutes, 10) : null, 
-                roles_count ? parseInt(roles_count, 10) : null, 
-                weather, time_of_day, 
-                learning_objectives ? JSON.stringify(learning_objectives) : null, id
+                title,
+                description,
+                difficulty,
+                duration_minutes
+                    ? parseInt(duration_minutes, 10)
+                    : null,
+                roles_count
+                    ? parseInt(roles_count, 10)
+                    : null,
+                weather,
+                time_of_day,
+                learning_objectives
+                    ? JSON.stringify(learning_objectives)
+                    : null,
+
+                play_store_url !== undefined,
+                play_store_url?.trim() || null,
+
+                app_store_url !== undefined,
+                app_store_url?.trim() || null,
+
+                id
             ]
         );
 
         if (result.rows.length === 0) {
-            return res.status(404).json({ error: 'Scenario not found' });
+            return res.status(404).json({
+                error: 'Scenario not found'
+            });
         }
 
-        res.status(200).json({ message: 'Scenario updated', scenario: result.rows[0] });
+        res.status(200).json({
+            message: 'Scenario updated',
+            scenario: result.rows[0]
+        });
     } catch (error) {
         console.error('Error updating scenario:', error);
-        res.status(500).json({ error: 'Failed to update scenario' });
+
+        res.status(500).json({
+            error: 'Failed to update scenario'
+        });
     }
 };
 
