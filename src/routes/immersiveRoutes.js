@@ -11,41 +11,7 @@ import {
 import { requireAuth } from "../middleware/requireAuth.js";
 
 export const router = express.Router();
-// ==========================================
-// STORE URL VALIDATION HELPER
-// ==========================================
 
-const isValidStoreUrl = (value, hostname) => {
-    if (
-        value === null ||
-        value === undefined ||
-        value === ''
-    ) {
-        return true;
-    }
-
-    if (typeof value !== 'string') {
-        return false;
-    }
-
-    if (!value.trim()) {
-        return true;
-    }
-
-    try {
-        const url = new URL(value.trim());
-
-        return (
-            url.protocol === 'https:' &&
-            url.hostname === hostname &&
-            !url.username &&
-            !url.password &&
-            !url.port
-        );
-    } catch {
-        return false;
-    }
-};
 // ==========================================
 // SCENARIOS ROUTES
 // ==========================================
