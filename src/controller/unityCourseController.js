@@ -343,9 +343,9 @@ const normalizeProgressRecord = (raw = {}) => {
       : clampProgress(rawProgress);
 
   // If progress is 100, force completed true.
-  if (progressPercentage >= 100) {
-    isCompleted = true;
-  }
+  // if (progressPercentage >= 100) {
+  //   isCompleted = true;
+  // }
 
   // If Unity did not send completed flag, default to false.
   if (isCompleted === null) {
@@ -353,9 +353,9 @@ const normalizeProgressRecord = (raw = {}) => {
   }
 
   // If completed is true, force percentage to 100.
-  if (isCompleted) {
-    progressPercentage = 100;
-  }
+  // if (isCompleted) {
+  //   progressPercentage = 100;
+  // }
 
   const startedAt = parseUnityTimestamp(
     raw.started_at ??
@@ -529,6 +529,87 @@ const upsertUnityCourse = async (record) => {
  * - If completed once, keep completed true.
  * - If completed true, completed_at is stored.
  */
+//old logic
+// const upsertUnityCourseProgress = async (user, course, record) => {
+//   const { rows } = await db.query(
+//     `
+//     INSERT INTO unity_course_progress (
+//       user_id,
+//       unity_course_id,
+//       progress_percentage,
+//       is_completed,
+//       started_at,
+//       completed_at,
+//       last_activity_at,
+//       unity_raw_user_id,
+//       unity_raw_course_id,
+//       raw_payload
+//     )
+//     VALUES (
+//       $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb
+//     )
+//     ON CONFLICT (user_id, unity_course_id)
+//     DO UPDATE SET
+//       progress_percentage = GREATEST(
+//         COALESCE(unity_course_progress.progress_percentage, 0),
+//         COALESCE(EXCLUDED.progress_percentage, 0)
+//       ),
+//       is_completed =
+//         unity_course_progress.is_completed
+//         OR EXCLUDED.is_completed
+//         OR GREATEST(
+//           COALESCE(unity_course_progress.progress_percentage, 0),
+//           COALESCE(EXCLUDED.progress_percentage, 0)
+//         ) >= 100,
+//       started_at = COALESCE(unity_course_progress.started_at, EXCLUDED.started_at),
+//       completed_at = CASE
+//         WHEN
+//           unity_course_progress.is_completed
+//           OR EXCLUDED.is_completed
+//           OR GREATEST(
+//             COALESCE(unity_course_progress.progress_percentage, 0),
+//             COALESCE(EXCLUDED.progress_percentage, 0)
+//           ) >= 100
+//         THEN COALESCE(unity_course_progress.completed_at, EXCLUDED.completed_at, CURRENT_TIMESTAMP)
+//         ELSE NULL
+//       END,
+//       last_activity_at = CASE
+//         WHEN unity_course_progress.last_activity_at IS NULL THEN EXCLUDED.last_activity_at
+//         WHEN EXCLUDED.last_activity_at IS NULL THEN unity_course_progress.last_activity_at
+//         ELSE GREATEST(unity_course_progress.last_activity_at, EXCLUDED.last_activity_at)
+//       END,
+//       unity_raw_user_id = COALESCE(EXCLUDED.unity_raw_user_id, unity_course_progress.unity_raw_user_id),
+//       unity_raw_course_id = COALESCE(EXCLUDED.unity_raw_course_id, unity_course_progress.unity_raw_course_id),
+//       raw_payload = EXCLUDED.raw_payload,
+//       updated_at = CURRENT_TIMESTAMP
+//     RETURNING
+//       progress_id,
+//       user_id,
+//       unity_course_id,
+//       progress_percentage,
+//       is_completed,
+//       started_at,
+//       completed_at,
+//       last_activity_at,
+//       created_at,
+//       updated_at
+//     `,
+//     [
+//       user.user_id,
+//       course.unity_course_id,
+//       record.progressPercentage,
+//       record.isCompleted,
+//       record.startedAt,
+//       record.completedAt,
+//       record.lastActivityAt,
+//       record.unityRawUserId ? String(record.unityRawUserId) : null,
+//       record.unityRawCourseId ? String(record.unityRawCourseId) : null,
+//       JSON.stringify(record.raw),
+//     ]
+//   );
+
+//   return rows[0];
+// };
 const upsertUnityCourseProgress = async (user, course, record) => {
   const { rows } = await db.query(
     `
@@ -549,38 +630,40 @@ const upsertUnityCourseProgress = async (user, course, record) => {
     )
     ON CONFLICT (user_id, unity_course_id)
     DO UPDATE SET
-      progress_percentage = GREATEST(
-        COALESCE(unity_course_progress.progress_percentage, 0),
-        COALESCE(EXCLUDED.progress_percentage, 0)
+      progress_percentage = EXCLUDED.progress_percentage,
+
+      is_completed = EXCLUDED.is_completed,
+
+      started_at = COALESCE(
+        EXCLUDED.started_at,
+        unity_course_progress.started_at
       ),
-      is_completed =
-        unity_course_progress.is_completed
-        OR EXCLUDED.is_completed
-        OR GREATEST(
-          COALESCE(unity_course_progress.progress_percentage, 0),
-          COALESCE(EXCLUDED.progress_percentage, 0)
-        ) >= 100,
-      started_at = COALESCE(unity_course_progress.started_at, EXCLUDED.started_at),
+
       completed_at = CASE
-        WHEN
-          unity_course_progress.is_completed
-          OR EXCLUDED.is_completed
-          OR GREATEST(
-            COALESCE(unity_course_progress.progress_percentage, 0),
-            COALESCE(EXCLUDED.progress_percentage, 0)
-          ) >= 100
-        THEN COALESCE(unity_course_progress.completed_at, EXCLUDED.completed_at, CURRENT_TIMESTAMP)
+        WHEN EXCLUDED.is_completed
+        THEN COALESCE(
+          EXCLUDED.completed_at,
+          CURRENT_TIMESTAMP
+        )
         ELSE NULL
       END,
-      last_activity_at = CASE
-        WHEN unity_course_progress.last_activity_at IS NULL THEN EXCLUDED.last_activity_at
-        WHEN EXCLUDED.last_activity_at IS NULL THEN unity_course_progress.last_activity_at
-        ELSE GREATEST(unity_course_progress.last_activity_at, EXCLUDED.last_activity_at)
-      END,
-      unity_raw_user_id = COALESCE(EXCLUDED.unity_raw_user_id, unity_course_progress.unity_raw_user_id),
-      unity_raw_course_id = COALESCE(EXCLUDED.unity_raw_course_id, unity_course_progress.unity_raw_course_id),
+
+      last_activity_at = EXCLUDED.last_activity_at,
+
+      unity_raw_user_id = COALESCE(
+        EXCLUDED.unity_raw_user_id,
+        unity_course_progress.unity_raw_user_id
+      ),
+
+      unity_raw_course_id = COALESCE(
+        EXCLUDED.unity_raw_course_id,
+        unity_course_progress.unity_raw_course_id
+      ),
+
       raw_payload = EXCLUDED.raw_payload,
+
       updated_at = CURRENT_TIMESTAMP
+
     RETURNING
       progress_id,
       user_id,
@@ -609,7 +692,6 @@ const upsertUnityCourseProgress = async (user, course, record) => {
 
   return rows[0];
 };
-
 /**
  * Full processing of one Unity progress record:
  * 1. Normalize payload
