@@ -1,31 +1,31 @@
 import { db } from "../db.js";
 import { departmentOf } from "../utils/rankGroups.js";
 
-const SEAMILES_TIERS = [
+export const SEAMILES_TIERS = [
     {
         tier_id: 1,
-        name: "The Explorer / The Curious Mind",
+        name: "The Explorer",
         min_seamiles: 0,
     },
     {
         tier_id: 2,
         name: "The Navigator of Knowledge",
-        min_seamiles: 10,
+        min_seamiles: 500,
     },
     {
         tier_id: 3,
-        name: "The Specialist / Operations Expertise",
-        min_seamiles: 25,
+        name: "The Specialist",
+        min_seamiles: 1500,
     },
     {
         tier_id: 4,
-        name: "The Expert / Trouble Shooter / Fire Fighter",
-        min_seamiles: 50,
+        name: "The Expert",
+        min_seamiles: 3000,
     },
     {
         tier_id: 5,
-        name: "The Master Commander with a Curious Mind",
-        min_seamiles: 100,
+        name: "The Master Commander",
+        min_seamiles: 5000,
     },
 ];
 // ======================================================

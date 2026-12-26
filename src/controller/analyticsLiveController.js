@@ -26,7 +26,7 @@ import {
 } from "./analyticsController.js";
 import { PILLARS, PILLAR_REQUIRED, TRAINING_TARGET } from "../config/pillarConfig.js";
 import { rankGroup, departmentOf, RANK_GROUPS } from "../utils/rankGroups.js";
-
+import { SEAMILES_TIERS } from "./seamilesController.js";
 // ------------------------------------------------------------
 // helpers
 // ------------------------------------------------------------
@@ -1442,13 +1442,18 @@ async function topGaps(scope) {
 // ============================================================
 
 async function seamiles(scope) {
-    const params = withoutDates(scope);
+    const params = [
+        ...withoutDates(scope),
+        JSON.stringify(SEAMILES_TIERS),
+    ];
 
     const rows = await q(
         `
         ${fmiCombinedCte},
 
-        -- TOTAL CREW AND READINESS
+        -- =================================================
+        -- CREW SUMMARY AND READINESS
+        -- =================================================
 
         crew_summary AS (
             SELECT
@@ -1463,7 +1468,9 @@ async function seamiles(scope) {
             FROM fmi_per_crew
         ),
 
-        -- CREW ACTIVE IN LAST 15 DAYS
+        -- =================================================
+        -- ACTIVE CREW IN LAST 15 DAYS
+        -- =================================================
 
         active_crew AS (
             SELECT
@@ -1478,10 +1485,12 @@ async function seamiles(scope) {
             WHERE a.occurred_at >=
                 NOW() - INTERVAL '15 days'
 
-            AND a.occurred_at <= NOW()
+              AND a.occurred_at <= NOW()
         ),
 
-        -- PENDING ASSIGNED TRAINING
+        -- =================================================
+        -- PENDING TRAINING
+        -- =================================================
 
         pending_training AS (
             SELECT
@@ -1491,19 +1500,317 @@ async function seamiles(scope) {
 
             WHERE t.assigned IS TRUE
 
-            AND t.status IS DISTINCT FROM
-                'cancelled'
+              AND t.status IS DISTINCT FROM
+                  'cancelled'
 
-            AND t.completion_status IS DISTINCT FROM
-                'completed'
+              AND t.completion_status IS DISTINCT FROM
+                  'completed'
         ),
 
-        -- CREW COUNT PER SHIP
+        -- =================================================
+        -- WALLET PER CREW MEMBER
+        -- =================================================
+
+        crew_wallets AS (
+            SELECT
+                u.user_id,
+                u.full_name,
+                u.rank AS crew_rank,
+
+                u.company_id,
+                u.company_name,
+
+                u.ship_id,
+                u.ship_name,
+
+                COALESCE(
+                    SUM(sl.seamiles),
+                    0
+                ) AS current_balance,
+
+                COALESCE(
+                    SUM(sl.seamiles) FILTER (
+                        WHERE sl.seamiles > 0
+                    ),
+                    0
+                ) AS lifetime_earned,
+
+                ABS(
+                    COALESCE(
+                        SUM(sl.seamiles) FILTER (
+                            WHERE sl.seamiles < 0
+                        ),
+                        0
+                    )
+                ) AS lifetime_spent
+
+            FROM fmi_crew u
+
+            LEFT JOIN public.seamiles_ledger sl
+                ON sl.user_id = u.user_id
+
+            GROUP BY
+                u.user_id,
+                u.full_name,
+                u.rank,
+                u.company_id,
+                u.company_name,
+                u.ship_id,
+                u.ship_name
+        ),
+
+        -- =================================================
+        -- WALLET KPI SUMMARY
+        -- =================================================
+
+        wallet_summary AS (
+            SELECT
+                COALESCE(
+                    SUM(current_balance) FILTER (
+                        WHERE current_balance > 0
+                    ),
+                    0
+                ) AS total_seamiles_held,
+
+                COUNT(*) FILTER (
+                    WHERE current_balance > 0
+                )::int AS people_with_seamiles,
+
+                ROUND(
+                    AVG(current_balance) FILTER (
+                        WHERE current_balance > 0
+                    ),
+                    2
+                ) AS average_seamiles_held,
+
+                COALESCE(
+                    SUM(lifetime_earned),
+                    0
+                ) AS total_seamiles_earned,
+
+                COALESCE(
+                    SUM(lifetime_spent),
+                    0
+                ) AS total_seamiles_spent
+
+            FROM crew_wallets
+        ),
+
+        -- =================================================
+        -- SHARED TIER DEFINITIONS
+        -- =================================================
+
+        tier_definitions AS (
+            SELECT
+                t.tier_id,
+                t.name,
+                t.min_seamiles,
+
+                LEAD(t.min_seamiles) OVER (
+                    ORDER BY t.min_seamiles
+                ) AS max_seamiles_exclusive
+
+            FROM JSONB_TO_RECORDSET(
+                $9::jsonb
+            ) AS t (
+                tier_id int,
+                name text,
+                min_seamiles numeric
+            )
+        ),
+
+        -- =================================================
+        -- ASSIGN TIER TO EACH CREW MEMBER
+        -- =================================================
+
+        crew_tiers AS (
+            SELECT
+                cw.*,
+
+                td.tier_id,
+                td.name AS tier_name
+
+            FROM crew_wallets cw
+
+            JOIN tier_definitions td
+                ON cw.lifetime_earned >=
+                   td.min_seamiles
+
+                AND (
+                    td.max_seamiles_exclusive
+                        IS NULL
+
+                    OR cw.lifetime_earned <
+                        td.max_seamiles_exclusive
+                )
+        ),
+
+        -- =================================================
+        -- TIER DISTRIBUTION
+        -- =================================================
+
+        tier_distribution AS (
+            SELECT
+                td.tier_id,
+                td.name,
+                td.min_seamiles,
+                td.max_seamiles_exclusive,
+
+                COUNT(ct.user_id)::int
+                    AS crew_count
+
+            FROM tier_definitions td
+
+            LEFT JOIN crew_tiers ct
+                ON ct.tier_id = td.tier_id
+
+            GROUP BY
+                td.tier_id,
+                td.name,
+                td.min_seamiles,
+                td.max_seamiles_exclusive
+        ),
+
+        -- =================================================
+        -- LIFETIME SHIP LEADERBOARD
+        -- =================================================
+
+        ship_totals AS (
+            SELECT
+                s.ship_id,
+                s.ship_name,
+
+                s.company_id,
+                cw.company_name,
+
+                COUNT(cw.user_id)::int
+                    AS crew_count,
+
+                COUNT(cw.user_id) FILTER (
+                    WHERE cw.lifetime_earned > 0
+                )::int AS earning_crew_count,
+
+                SUM(cw.lifetime_earned)
+                    AS total_seamiles_earned
+
+            FROM crew_wallets cw
+
+            JOIN fmi_ships s
+                ON s.ship_id = cw.ship_id
+
+                AND s.company_id = cw.company_id
+
+            GROUP BY
+                s.ship_id,
+                s.ship_name,
+                s.company_id,
+                cw.company_name
+
+            HAVING SUM(cw.lifetime_earned) > 0
+        ),
+
+        ranked_ships AS (
+            SELECT
+                ROW_NUMBER() OVER (
+                    ORDER BY
+                        total_seamiles_earned DESC,
+                        ship_id ASC
+                )::int AS rank,
+
+                *
+
+            FROM ship_totals
+        ),
+
+        -- =================================================
+        -- LIFETIME COMPANY LEADERBOARD
+        -- =================================================
+
+        company_totals AS (
+            SELECT
+                company_id,
+                company_name,
+
+                COUNT(*)::int
+                    AS crew_count,
+
+                COUNT(*) FILTER (
+                    WHERE lifetime_earned > 0
+                )::int AS earning_crew_count,
+
+                SUM(lifetime_earned)
+                    AS total_seamiles_earned
+
+            FROM crew_wallets
+
+            GROUP BY
+                company_id,
+                company_name
+
+            HAVING SUM(lifetime_earned) > 0
+        ),
+
+        ranked_companies AS (
+            SELECT
+                ROW_NUMBER() OVER (
+                    ORDER BY
+                        total_seamiles_earned DESC,
+                        company_id ASC
+                )::int AS rank,
+
+                *
+
+            FROM company_totals
+        ),
+
+        -- =================================================
+        -- LIFETIME CREW LEADERBOARD
+        -- =================================================
+
+        ranked_crew AS (
+            SELECT
+                ROW_NUMBER() OVER (
+                    ORDER BY
+                        lifetime_earned DESC,
+                        user_id ASC
+                )::int AS rank,
+
+                user_id,
+                full_name,
+                crew_rank,
+
+                company_id,
+                company_name,
+
+                ship_id,
+                ship_name,
+
+                lifetime_earned
+                    AS total_seamiles_earned,
+
+                lifetime_spent
+                    AS total_seamiles_spent,
+
+                current_balance,
+
+                tier_id AS current_tier,
+                tier_name
+
+            FROM crew_tiers
+
+            WHERE lifetime_earned > 0
+        ),
+
+        -- =================================================
+        -- EXISTING MONTHLY SHIP LEADERBOARD
+        -- =================================================
+        -- Preserved for backward compatibility.
 
         ship_crew_counts AS (
             SELECT
                 ship_id,
                 company_id,
+
                 COUNT(*)::int AS crew_count
 
             FROM fmi_crew
@@ -1515,9 +1822,7 @@ async function seamiles(scope) {
                 company_id
         ),
 
-        -- MONTHLY SHIP EARNINGS
-
-        ship_earnings AS (
+        monthly_ship_earnings AS (
             SELECT
                 s.ship_id,
                 s.ship_name,
@@ -1534,6 +1839,7 @@ async function seamiles(scope) {
 
             JOIN fmi_ships s
                 ON s.ship_id = sl.ship_id
+
                 AND s.company_id = sl.company_id
 
             JOIN fmi_companies co
@@ -1546,32 +1852,40 @@ async function seamiles(scope) {
 
             WHERE sl.seamiles > 0
 
-                AND u.role_id = 4
+              AND u.role_id = 4
 
-                AND sl.created_at >= DATE_TRUNC(
-                    'month',
-                    NOW(),
-                    'Asia/Kolkata'
-                )
+              AND sl.created_at >= DATE_TRUNC(
+                  'month',
+                  NOW(),
+                  'Asia/Kolkata'
+              )
 
-                AND sl.created_at <= NOW()
+              AND sl.created_at <= NOW()
 
-                AND (
-                    f.rank IS NULL
-                    OR LOWER(COALESCE(u.rank, '')) =
-                        LOWER(f.rank)
-                )
+              AND (
+                  f.rank IS NULL
 
-                AND (
-                    f.crew_status IS NULL
-                    OR LOWER(COALESCE(u.status, '')) =
-                        LOWER(f.crew_status)
-                )
+                  OR LOWER(
+                      COALESCE(u.rank, '')
+                  ) = LOWER(f.rank)
+              )
 
-                AND (
-                    NOT f.exclude_test
-                    OR COALESCE(u.is_test_user, false) = false
-                )
+              AND (
+                  f.crew_status IS NULL
+
+                  OR LOWER(
+                      COALESCE(u.status, '')
+                  ) = LOWER(f.crew_status)
+              )
+
+              AND (
+                  NOT f.exclude_test
+
+                  OR COALESCE(
+                      u.is_test_user,
+                      false
+                  ) = false
+              )
 
             GROUP BY
                 s.ship_id,
@@ -1580,9 +1894,7 @@ async function seamiles(scope) {
                 co.company_name
         ),
 
-        -- SHIP LEADERBOARD RANKING
-
-        ranked_ships AS (
+        monthly_ranked_ships AS (
             SELECT
                 ROW_NUMBER() OVER (
                     ORDER BY
@@ -1592,6 +1904,7 @@ async function seamiles(scope) {
 
                 se.ship_id,
                 se.ship_name,
+
                 se.company_id,
                 se.company_name,
 
@@ -1601,31 +1914,93 @@ async function seamiles(scope) {
                 ) AS crew_count,
 
                 se.earning_crew_count,
+
                 se.total_seamiles_earned
 
-            FROM ship_earnings se
+            FROM monthly_ship_earnings se
 
             LEFT JOIN ship_crew_counts sc
                 ON sc.ship_id = se.ship_id
+
                 AND sc.company_id = se.company_id
         )
 
+        -- =================================================
         -- FINAL RESPONSE
+        -- =================================================
 
         SELECT
             cs.total_crew,
+
             ac.active_crew_last_15_days,
+
             pt.pending_training,
+
             cs.not_ready_crew,
+
             cs.readiness_total,
+
+            ws.total_seamiles_held,
+
+            ws.people_with_seamiles,
+
+            ws.average_seamiles_held,
+
+            ws.total_seamiles_earned,
+
+            ws.total_seamiles_spent,
+
+            ROUND(
+                100.0 * cs.not_ready_crew
+                / NULLIF(cs.readiness_total, 0),
+                2
+            ) AS not_ready_percentage,
+
+            -- Existing monthly earnings
 
             (
                 SELECT COALESCE(
                     SUM(total_seamiles_earned),
                     0
                 )
-                FROM ship_earnings
+
+                FROM monthly_ship_earnings
+
             ) AS earned_this_month,
+
+            -- Existing monthly top 5 leaderboard
+
+            (
+                SELECT COALESCE(
+                    JSONB_AGG(
+                        TO_JSONB(rs)
+                        ORDER BY rs.rank
+                    ),
+                    '[]'::jsonb
+                )
+
+                FROM monthly_ranked_ships rs
+
+                WHERE rs.rank <= 5
+
+            ) AS leaderboard,
+
+            -- Overall five-tier distribution
+
+            (
+                SELECT COALESCE(
+                    JSONB_AGG(
+                        TO_JSONB(td)
+                        ORDER BY td.tier_id
+                    ),
+                    '[]'::jsonb
+                )
+
+                FROM tier_distribution td
+
+            ) AS tier_distribution,
+
+            -- New lifetime ship leaderboard
 
             (
                 SELECT COALESCE(
@@ -1638,22 +2013,67 @@ async function seamiles(scope) {
 
                 FROM ranked_ships rs
 
-                WHERE rs.rank <= 5
+                WHERE rs.rank <= 10
 
-            ) AS leaderboard
+            ) AS ship_leaderboard,
+
+            -- New lifetime company leaderboard
+
+            (
+                SELECT COALESCE(
+                    JSONB_AGG(
+                        TO_JSONB(rc)
+                        ORDER BY rc.rank
+                    ),
+                    '[]'::jsonb
+                )
+
+                FROM ranked_companies rc
+
+                WHERE rc.rank <= 10
+
+            ) AS company_leaderboard,
+
+            -- New lifetime crew leaderboard
+
+            (
+                SELECT COALESCE(
+                    JSONB_AGG(
+                        TO_JSONB(rc)
+                        ORDER BY rc.rank
+                    ),
+                    '[]'::jsonb
+                )
+
+                FROM ranked_crew rc
+
+                WHERE rc.rank <= 10
+
+            ) AS crew_leaderboard
 
         FROM crew_summary cs
 
         CROSS JOIN active_crew ac
 
         CROSS JOIN pending_training pt
+
+        CROSS JOIN wallet_summary ws
         `,
         params
     );
 
     const data = rows[0];
 
+    const toNullableNumber = (value) =>
+        value == null
+            ? null
+            : Number(value);
+
     return {
+        // =============================================
+        // EXISTING FIELDS
+        // =============================================
+
         total_crew: Number(
             data.total_crew
         ),
@@ -1678,7 +2098,74 @@ async function seamiles(scope) {
             data.earned_this_month
         ),
 
-        leaderboard: data.leaderboard || [],
+        leaderboard:
+            data.leaderboard || [],
+
+        total_seamiles_earned: Number(
+            data.total_seamiles_earned
+        ),
+
+        total_seamiles_spent: Number(
+            data.total_seamiles_spent
+        ),
+
+        // =============================================
+        // NEW KPI SUMMARY
+        // =============================================
+
+        summary: {
+            total_crew: Number(
+                data.total_crew
+            ),
+
+            total_seamiles_held: Number(
+                data.total_seamiles_held
+            ),
+
+            people_with_seamiles: Number(
+                data.people_with_seamiles
+            ),
+
+            average_seamiles_held:
+                toNullableNumber(
+                    data.average_seamiles_held
+                ),
+
+            not_ready_crew: Number(
+                data.not_ready_crew
+            ),
+
+            readiness_total: Number(
+                data.readiness_total
+            ),
+
+            not_ready_percentage:
+                toNullableNumber(
+                    data.not_ready_percentage
+                ),
+        },
+
+        // =============================================
+        // FIVE-TIER DISTRIBUTION
+        // =============================================
+
+        tier_distribution:
+            data.tier_distribution || [],
+
+        // =============================================
+        // THREE LIFETIME LEADERBOARDS
+        // =============================================
+
+        leaderboards: {
+            ships:
+                data.ship_leaderboard || [],
+
+            companies:
+                data.company_leaderboard || [],
+
+            crew:
+                data.crew_leaderboard || [],
+        },
     };
 }
 // ------------------------------------------------------------
