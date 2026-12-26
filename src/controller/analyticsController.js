@@ -673,7 +673,55 @@ fmi_certificate_user AS (
 
   GROUP BY c.user_id
 ),
+-- ======================================================
+-- IMMERSIVE OUTCOMES PER USER AND APPLICATION
+-- ======================================================
 
+fmi_immersive_facts AS (
+  SELECT
+    o.user_id,
+    o.app_name,
+
+    MIN(o.completed_at) AS first_attempt_at,
+
+    MIN(o.completed_at) FILTER (
+      WHERE o.is_certificate_generated = TRUE
+    ) AS first_certified_at
+
+  FROM public.unity_course_outcomes o
+
+  INNER JOIN fmi_crew u
+    ON u.user_id = o.user_id
+
+  WHERE o.completed_at <= NOW()
+
+  GROUP BY
+    o.user_id,
+    o.app_name
+),
+
+-- ======================================================
+-- IMMERSIVE AGGREGATE PER USER
+-- ======================================================
+
+fmi_immersive_user AS (
+  SELECT
+    user_id,
+
+    COUNT(*)::int AS immersive_attempted,
+
+    COUNT(*) FILTER (
+      WHERE first_certified_at IS NOT NULL
+    )::int AS immersive_certified,
+
+    COUNT(*) FILTER (
+      WHERE first_certified_at IS NULL
+    )::int AS immersive_not_certified
+
+  FROM fmi_immersive_facts
+
+  GROUP BY user_id
+),
 -- CATEGORY MATRIX; join through scoped USERS, not stale m.company_id/ship_id.
 fmi_matrix_user AS (
   SELECT
@@ -689,6 +737,14 @@ fmi_matrix_user AS (
 fmi_per_crew AS (
   SELECT
     u.*,
+        COALESCE(i.immersive_attempted, 0)
+      AS immersive_attempted,
+
+    COALESCE(i.immersive_certified, 0)
+      AS immersive_certified,
+
+    COALESCE(i.immersive_not_certified, 0)
+      AS immersive_not_certified,
 
     COALESCE(t.training_enrolments, 0)
       AS training_enrolments,
@@ -754,6 +810,8 @@ fmi_per_crew AS (
     END AS readiness_status
 
   FROM fmi_crew u
+  LEFT JOIN fmi_immersive_user i
+  ON i.user_id = u.user_id
 
   LEFT JOIN fmi_training_user t
     ON t.user_id = u.user_id

@@ -71,17 +71,63 @@ const monthLabel = (iso) => MONTH_NAMES[Number(iso.slice(5, 7)) - 1];
 // Totals used to derive the five pillar scores, per group.
 const PILLAR_SUMS = (alias = "p") => `
   COUNT(${alias}.user_id)::int AS crew,
-  COALESCE(SUM(${alias}.training_eligible), 0)::int AS training_eligible,
-  COALESCE(SUM(${alias}.training_completed), 0)::int AS training_completed,
-  COALESCE(SUM(${alias}.assessment_evaluated), 0)::int AS assess_evaluated,
-  COALESCE(SUM(${alias}.assessment_passed), 0)::int AS assess_passed,
-  COALESCE(SUM(${alias}.assessment_failed), 0)::int AS assess_failed,
-  COALESCE(SUM(${alias}.assessment_score_sum), 0)::float8 AS score_sum,
-  COALESCE(SUM(${alias}.assessment_score_count), 0)::int AS score_count,
-  COALESCE(SUM(${alias}.assessment_attempts), 0)::int AS assess_attempts,
-  COALESCE(SUM(${alias}.certificates_held), 0)::int AS certs_held,
-  COALESCE(SUM(${alias}.certificates_valid), 0)::int AS certs_valid,
-  COALESCE(SUM(${alias}.readiness_score), 0)::float8 AS readiness_sum,
+
+  COALESCE(
+    SUM(${alias}.training_eligible), 0
+  )::int AS training_eligible,
+
+  COALESCE(
+    SUM(${alias}.training_completed), 0
+  )::int AS training_completed,
+
+  COALESCE(
+    SUM(${alias}.assessment_evaluated), 0
+  )::int AS assess_evaluated,
+
+  COALESCE(
+    SUM(${alias}.assessment_passed), 0
+  )::int AS assess_passed,
+
+  COALESCE(
+    SUM(${alias}.assessment_failed), 0
+  )::int AS assess_failed,
+
+  COALESCE(
+    SUM(${alias}.assessment_score_sum), 0
+  )::float8 AS score_sum,
+
+  COALESCE(
+    SUM(${alias}.assessment_score_count), 0
+  )::int AS score_count,
+
+  COALESCE(
+    SUM(${alias}.assessment_attempts), 0
+  )::int AS assess_attempts,
+
+  COALESCE(
+    SUM(${alias}.certificates_held), 0
+  )::int AS certs_held,
+
+  COALESCE(
+    SUM(${alias}.certificates_valid), 0
+  )::int AS certs_valid,
+
+  COALESCE(
+    SUM(${alias}.immersive_attempted), 0
+  )::int AS immersive_attempted,
+
+  COALESCE(
+    SUM(${alias}.immersive_certified), 0
+  )::int AS immersive_certified,
+
+  COALESCE(
+    SUM(${alias}.immersive_not_certified), 0
+  )::int AS immersive_not_certified,
+
+  COALESCE(
+    SUM(${alias}.readiness_score), 0
+  )::float8 AS readiness_sum,
+
   COUNT(${alias}.readiness_score)::int AS readiness_n
 `;
 
@@ -96,13 +142,51 @@ const addSums = (a, b) => {
 // One row of sums -> pillar scores and index.
 function pillarsFromSums(s) {
   const pillars = {
-    learn: pct(s.training_completed, s.training_eligible),
-    competency: pct(s.assess_passed, s.assess_evaluated),
-    immersive: null, // waiting for the Unity completion signal
-    assurance: pct(s.certs_valid, s.certs_held),
-    intelligence: s.readiness_n > 0 ? round(s.readiness_sum / s.readiness_n) : null,
+    // Learn
+    learn: pct(
+      s.training_completed,
+      s.training_eligible
+    ),
+
+    // Competency
+    competency: pct(
+      s.assess_passed,
+      s.assess_evaluated
+    ),
+
+    // Immersive
+    immersive: pct(
+      s.immersive_certified,
+      s.immersive_attempted
+    ),
+
+    // Assurance
+    assurance: pct(
+      s.certs_valid,
+      s.certs_held
+    ),
+
+    // Intelligence
+    intelligence:
+      s.readiness_n > 0
+        ? round(
+            s.readiness_sum / s.readiness_n
+          )
+        : null,
   };
-  pillars.index = round(avg([pillars.learn, pillars.competency, pillars.immersive, pillars.assurance, pillars.intelligence]), 0);
+
+  // Overall competency index
+  pillars.index = round(
+    avg([
+      pillars.learn,
+      pillars.competency,
+      pillars.immersive,
+      pillars.assurance,
+      pillars.intelligence,
+    ]),
+    0
+  );
+
   return pillars;
 }
 
@@ -270,38 +354,146 @@ async function incidentRequests(scope) {
 
 // Pillar values as of given dates (used for "now", "last month" and trends).
 async function pillarsAsOf(scope, dates) {
-  const params = [...withoutDates(scope), dates];
+  const params = [
+    ...withoutDates(scope),
+    dates,
+  ];
+
   const rows = await q(
-    `${fmiCombinedCte},
-     d AS (SELECT x::date AS d FROM unnest($9::date[]) AS x)
-     SELECT
-       to_char(d.d, 'YYYY-MM-DD') AS as_of,
-       (SELECT COUNT(*) FROM fmi_training_facts t
-         WHERE t.status <> 'cancelled' AND t.completion_status = 'completed'
-           AND t.completed_at::date <= d.d)::int AS tc,
-       (SELECT COUNT(*) FROM fmi_training_facts t
-         WHERE t.status <> 'cancelled' AND t.enrolled_at::date <= d.d)::int AS te,
-       (SELECT COUNT(*) FROM fmi_attempt_facts x
-         WHERE x.status = 'evaluated' AND x.is_passed IS NOT NULL
-           AND COALESCE(x.submitted_at, x.started_at)::date <= d.d)::int AS ae,
-       (SELECT COUNT(*) FROM fmi_attempt_facts x
-         WHERE x.status = 'evaluated' AND x.is_passed IS TRUE
-           AND COALESCE(x.submitted_at, x.started_at)::date <= d.d)::int AS ap,
-       (SELECT COUNT(*) FROM fmi_certificate_facts c
-         WHERE (c.issue_date IS NULL OR c.issue_date <= d.d)
-           AND c.computed_status <> 'revoked')::int AS ch,
-       (SELECT COUNT(*) FROM fmi_certificate_facts c
-         WHERE (c.issue_date IS NULL OR c.issue_date <= d.d)
-           AND c.computed_status NOT IN ('revoked', 'failed')
-           AND (c.expiry_date IS NULL OR c.expiry_date >= d.d))::int AS cv
-     FROM d ORDER BY d.d`,
+    `
+    ${fmiCombinedCte},
+
+    d AS (
+      SELECT x::date AS d
+      FROM unnest($9::date[]) AS x
+    )
+
+    SELECT
+      TO_CHAR(d.d, 'YYYY-MM-DD') AS as_of,
+
+      -- ================================================
+      -- LEARN
+      -- ================================================
+
+      (
+        SELECT COUNT(*)
+        FROM fmi_training_facts t
+        WHERE t.status <> 'cancelled'
+          AND t.completion_status = 'completed'
+          AND t.completed_at::date <= d.d
+      )::int AS tc,
+
+      (
+        SELECT COUNT(*)
+        FROM fmi_training_facts t
+        WHERE t.status <> 'cancelled'
+          AND t.enrolled_at::date <= d.d
+      )::int AS te,
+
+      -- ================================================
+      -- COMPETENCY
+      -- ================================================
+
+      (
+        SELECT COUNT(*)
+        FROM fmi_attempt_facts x
+        WHERE x.status = 'evaluated'
+          AND x.is_passed IS NOT NULL
+          AND COALESCE(
+            x.submitted_at,
+            x.started_at
+          )::date <= d.d
+      )::int AS ae,
+
+      (
+        SELECT COUNT(*)
+        FROM fmi_attempt_facts x
+        WHERE x.status = 'evaluated'
+          AND x.is_passed IS TRUE
+          AND COALESCE(
+            x.submitted_at,
+            x.started_at
+          )::date <= d.d
+      )::int AS ap,
+
+      -- ================================================
+      -- IMMERSIVE
+      -- ================================================
+
+      (
+        SELECT COUNT(*)
+        FROM fmi_immersive_facts i
+        WHERE i.first_attempt_at::date <= d.d
+      )::int AS immersive_attempted,
+
+      (
+        SELECT COUNT(*)
+        FROM fmi_immersive_facts i
+        WHERE i.first_attempt_at::date <= d.d
+          AND i.first_certified_at IS NOT NULL
+          AND i.first_certified_at::date <= d.d
+      )::int AS immersive_certified,
+
+      -- ================================================
+      -- ASSURANCE
+      -- ================================================
+
+      (
+        SELECT COUNT(*)
+        FROM fmi_certificate_facts c
+        WHERE (
+          c.issue_date IS NULL
+          OR c.issue_date <= d.d
+        )
+          AND c.computed_status <> 'revoked'
+      )::int AS ch,
+
+      (
+        SELECT COUNT(*)
+        FROM fmi_certificate_facts c
+        WHERE (
+          c.issue_date IS NULL
+          OR c.issue_date <= d.d
+        )
+          AND c.computed_status NOT IN (
+            'revoked',
+            'failed'
+          )
+          AND (
+            c.expiry_date IS NULL
+            OR c.expiry_date >= d.d
+          )
+      )::int AS cv
+
+    FROM d
+
+    ORDER BY d.d
+    `,
     params
   );
+
   return rows.map((r) => ({
     asOf: r.as_of,
-    learn: pct(r.tc, r.te),
-    competency: pct(r.ap, r.ae),
-    assurance: pct(r.cv, r.ch),
+
+    learn: pct(
+      r.tc,
+      r.te
+    ),
+
+    competency: pct(
+      r.ap,
+      r.ae
+    ),
+
+    immersive: pct(
+      r.immersive_certified,
+      r.immersive_attempted
+    ),
+
+    assurance: pct(
+      r.cv,
+      r.ch
+    ),
   }));
 }
 
@@ -323,124 +515,489 @@ async function liveSums(scope) {
 // Fleet Competency Index + Pillar Scores + Competency Map measures
 async function pillars(scope) {
   const today = isoDate(new Date());
+
   const now = new Date();
-  const lastMonthEnd = isoDate(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0)));
-  const [s, hist] = await Promise.all([liveSums(scope), pillarsAsOf(scope, [lastMonthEnd, today])]);
-  const prev = hist.find((h) => h.asOf === lastMonthEnd) || {};
+
+  const lastMonthEnd = isoDate(
+    new Date(
+      Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        0
+      )
+    )
+  );
+
+  // ====================================================
+  // GET CURRENT AND HISTORICAL PILLAR DATA
+  // ====================================================
+
+  const [s, hist] = await Promise.all([
+    liveSums(scope),
+
+    pillarsAsOf(
+      scope,
+      [lastMonthEnd, today]
+    ),
+  ]);
+
+  const prev =
+    hist.find(
+      (h) => h.asOf === lastMonthEnd
+    ) || {};
 
   const current = pillarsFromSums(s);
+
+  // ====================================================
+  // PILLAR SCORES
+  // ====================================================
+
   const items = PILLARS.map(({ key, label }) => {
     const value = current[key];
-    const previous = key === "intelligence" || key === "immersive" ? null : prev[key] ?? null;
+
+    const previous =
+      key === "intelligence"
+        ? null
+        : prev[key] ?? null;
+
     return {
       key,
+
       label,
-      value: value == null ? null : Math.round(value),
+
+      value:
+        value == null
+          ? null
+          : Math.round(value),
+
       required: PILLAR_REQUIRED[key],
-      previous: previous == null ? null : Math.round(previous),
-      change: value != null && previous != null ? Math.round(value) - Math.round(previous) : null,
+
+      previous:
+        previous == null
+          ? null
+          : Math.round(previous),
+
+      change:
+        value != null &&
+        previous != null
+          ? Math.round(value) -
+            Math.round(previous)
+          : null,
+
       available: value != null,
+
       note:
-        key === "immersive"
-          ? "Waiting for the Unity apps to send training completions. Only future completions will be counted."
+        key === "immersive" &&
+        value == null
+          ? "No immersive training outcomes recorded for the selected crew."
           : null,
     };
   });
 
-  // Index: average of the pillars that have data. Last month uses the same pillars.
-  const availableKeys = items.filter((i) => i.available).map((i) => i.key);
-  const indexNow = round(avg(availableKeys.map((k) => current[k])), 0);
-  const comparable = availableKeys.filter((k) => prev[k] != null);
-  const indexPrev = comparable.length === availableKeys.length && comparable.length
-    ? round(avg(comparable.map((k) => prev[k])), 0)
-    : null;
+  // ====================================================
+  // FLEET COMPETENCY INDEX
+  // ====================================================
+
+  const availableKeys = items
+    .filter((i) => i.available)
+    .map((i) => i.key);
+
+  const indexNow = round(
+    avg(
+      availableKeys.map(
+        (key) => current[key]
+      )
+    ),
+    0
+  );
+
+  const comparable = availableKeys.filter(
+    (key) => prev[key] != null
+  );
+
+  const indexPrev =
+    comparable.length === availableKeys.length &&
+    comparable.length > 0
+      ? round(
+          avg(
+            comparable.map(
+              (key) => prev[key]
+            )
+          ),
+          0
+        )
+      : null;
 
   const crew = s.crew;
-  const requiredAvg = round(avg(PILLARS.map((p) => PILLAR_REQUIRED[p.key])), 0);
+
+  const requiredAvg = round(
+    avg(
+      PILLARS.map(
+        (p) => PILLAR_REQUIRED[p.key]
+      )
+    ),
+    0
+  );
+
+  // ====================================================
+  // ASSESSMENTS IN LAST THREE MONTHS
+  // ====================================================
 
   const [quarter] = await q(
-    `${fmiCombinedCte}
-     SELECT COUNT(*)::int AS n FROM fmi_attempt_facts a
-      WHERE a.started_at >= NOW() - INTERVAL '3 months'`,
+    `
+    ${fmiCombinedCte}
+
+    SELECT COUNT(*)::int AS n
+
+    FROM fmi_attempt_facts a
+
+    WHERE a.started_at >=
+      NOW() - INTERVAL '3 months'
+    `,
     withoutDates(scope)
   );
 
-  const measure = (key, label, value, unit = "") => ({ key, label, value, unit });
-  const keep = (list) => list.filter((m) => m.value != null);
+  // ====================================================
+  // COMPETENCY MAP HELPERS
+  // ====================================================
+
+  const measure = (
+    key,
+    label,
+    value,
+    unit = ""
+  ) => ({
+    key,
+    label,
+    value,
+    unit,
+  });
+
+  const keep = (list) =>
+    list.filter(
+      (m) => m.value != null
+    );
+
+  // ====================================================
+  // COMPETENCY MAP
+  // ====================================================
+
   const measures = {
+    // --------------------------------------------------
+    // LEARN
+    // --------------------------------------------------
+
     learn: keep([
-      measure("completion", "Course completion", current.learn, "%"),
-      measure("completed", "Modules completed", s.training_completed),
-      measure("pending", "Training pending", Math.max(s.training_eligible - s.training_completed, 0)),
+      measure(
+        "completion",
+        "Course completion",
+        current.learn,
+        "%"
+      ),
+
+      measure(
+        "completed",
+        "Modules completed",
+        s.training_completed
+      ),
+
+      measure(
+        "pending",
+        "Training pending",
+        Math.max(
+          s.training_eligible -
+            s.training_completed,
+          0
+        )
+      ),
     ]),
+
+    // --------------------------------------------------
+    // COMPETENCY
+    // --------------------------------------------------
+
     competency: keep([
-      measure("passRate", "Assessment pass rate", current.competency, "%"),
-      measure("quarter", "Assessments this quarter", quarter.n),
-      measure("avgScore", "Average score", s.score_count > 0 ? round(s.score_sum / s.score_count) : null, "%"),
-      measure("failed", "Failed assessments", s.assess_failed),
+      measure(
+        "passRate",
+        "Assessment pass rate",
+        current.competency,
+        "%"
+      ),
+
+      measure(
+        "quarter",
+        "Assessments this quarter",
+        quarter.n
+      ),
+
+      measure(
+        "avgScore",
+        "Average score",
+        s.score_count > 0
+          ? round(
+              s.score_sum /
+                s.score_count
+            )
+          : null,
+        "%"
+      ),
+
+      measure(
+        "failed",
+        "Failed assessments",
+        s.assess_failed
+      ),
     ]),
-    immersive: [],
+
+    // --------------------------------------------------
+    // IMMERSIVE
+    // --------------------------------------------------
+
+    immersive: keep([
+      measure(
+        "certificationRate",
+        "Certification rate",
+        current.immersive,
+        "%"
+      ),
+
+      measure(
+        "attempted",
+        "User-app pairs attempted",
+        s.immersive_attempted
+      ),
+
+      measure(
+        "certified",
+        "Certified user-app pairs",
+        s.immersive_certified
+      ),
+
+      measure(
+        "notCertified",
+        "Not certified",
+        s.immersive_not_certified
+      ),
+    ]),
+
+    // --------------------------------------------------
+    // ASSURANCE
+    // --------------------------------------------------
+
     assurance: keep([
-      measure("validity", "Certificate validity", current.assurance, "%"),
-      measure("held", "Certificates held", s.certs_held),
-      measure("hardStop", "Seafarers with a hard stop", s.hard_stop_crew),
+      measure(
+        "validity",
+        "Certificate validity",
+        current.assurance,
+        "%"
+      ),
+
+      measure(
+        "held",
+        "Certificates held",
+        s.certs_held
+      ),
+
+      measure(
+        "hardStop",
+        "Seafarers with a hard stop",
+        s.hard_stop_crew
+      ),
     ]),
+
+    // --------------------------------------------------
+    // INTELLIGENCE
+    // --------------------------------------------------
+
     intelligence: keep([
-      measure("readiness", "Readiness", current.intelligence, "%"),
-      measure("notReady", "Not ready", s.not_ready + s.unassessed),
-      measure("hardStop", "Certificate hard stops", s.hard_stop_crew),
+      measure(
+        "readiness",
+        "Readiness",
+        current.intelligence,
+        "%"
+      ),
+
+      measure(
+        "notReady",
+        "Not ready",
+        s.not_ready + s.unassessed
+      ),
+
+      measure(
+        "hardStop",
+        "Certificate hard stops",
+        s.hard_stop_crew
+      ),
     ]),
   };
+
+  // ====================================================
+  // FINAL RESPONSE
+  // ====================================================
 
   return {
     index: {
       value: indexNow,
+
       previous: indexPrev,
-      change: indexNow != null && indexPrev != null ? indexNow - indexPrev : null,
+
+      change:
+        indexNow != null &&
+        indexPrev != null
+          ? indexNow - indexPrev
+          : null,
+
       target: requiredAvg,
-      assessed: crew - s.unassessed,
+
+      assessed:
+        crew - s.unassessed,
+
       totalCrew: crew,
-      openGaps: Math.max(s.matrix_assigned - s.matrix_completed, 0),
+
+      openGaps: Math.max(
+        s.matrix_assigned -
+          s.matrix_completed,
+        0
+      ),
+
       atRisk: s.not_ready,
+
       pillarsCounted: availableKeys,
     },
+
     pillars: items,
+
     measures,
+
     lastMonthEnd,
   };
 }
 
 // Competency Index Trends (month ends, pillars that can be rebuilt from dates)
 async function pillarTrends(scope, req) {
-  const months = Math.min(Math.max(parseInt(req.query.months, 10) || 6, 2), 24);
+  // ====================================================
+  // VALIDATE MONTHS
+  // ====================================================
+
+  const months = Math.min(
+    Math.max(
+      parseInt(req.query.months, 10) || 6,
+      2
+    ),
+    24
+  );
+
   const dates = monthEnds(months);
-  const [hist, s] = await Promise.all([pillarsAsOf(scope, dates), liveSums(scope)]);
-  const intelligenceNow = pillarsFromSums(s).intelligence;
+
+  // ====================================================
+  // GET HISTORICAL AND CURRENT DATA
+  // ====================================================
+
+  const [hist, s] = await Promise.all([
+    pillarsAsOf(scope, dates),
+
+    liveSums(scope),
+  ]);
+
+  const intelligenceNow =
+    pillarsFromSums(s).intelligence;
+
+  // ====================================================
+  // DETERMINE COMPARABLE INDEX BASIS
+  // ====================================================
+
+  const hasImmersiveHistory =
+    hist.length > 0 &&
+    hist.every(
+      (h) => h.immersive != null
+    );
+
+  const indexBasis = [
+    "learn",
+    "competency",
+    "assurance",
+  ];
+
+  // Include Immersive in the historical index only when
+  // data exists for every selected month.
+
+  if (hasImmersiveHistory) {
+    indexBasis.splice(
+      2,
+      0,
+      "immersive"
+    );
+  }
+
+  // ====================================================
+  // BUILD MONTHLY TREND POINTS
+  // ====================================================
+
   const points = hist.map((h, i) => {
     const values = {
       learn: h.learn,
+
       competency: h.competency,
-      immersive: null,
+
+      immersive: h.immersive,
+
       assurance: h.assurance,
-      intelligence: i === hist.length - 1 ? intelligenceNow : null,
-    };
-    return {
-      asOf: h.asOf,
-      month: monthLabel(h.asOf),
-      ...values,
-      // Same three pillars at every date so the line is comparable over time.
-      index:
-        values.learn != null && values.competency != null && values.assurance != null
-          ? round(avg([values.learn, values.competency, values.assurance]), 0)
+
+      intelligence:
+        i === hist.length - 1
+          ? intelligenceNow
           : null,
     };
+
+    const indexValues = indexBasis.map(
+      (key) => values[key]
+    );
+
+    const hasIndexData = indexValues.every(
+      (value) => value != null
+    );
+
+    return {
+      asOf: h.asOf,
+
+      month: monthLabel(h.asOf),
+
+      ...values,
+
+      index: hasIndexData
+        ? round(
+            avg(indexValues),
+            0
+          )
+        : null,
+    };
   });
-  const required = PILLARS.map((p) => PILLAR_REQUIRED[p.key]);
+
+  // ====================================================
+  // TARGET
+  // ====================================================
+
+  const target = round(
+    avg(
+      indexBasis.map(
+        (key) => PILLAR_REQUIRED[key]
+      )
+    ),
+    0
+  );
+
+  // ====================================================
+  // FINAL RESPONSE
+  // ====================================================
+
   return {
     points,
-    target: round(avg(required), 0),
+
+    target,
+
     required: PILLAR_REQUIRED,
-    indexBasis: ["learn", "competency", "assurance"],
+
+    indexBasis,
   };
 }
 
