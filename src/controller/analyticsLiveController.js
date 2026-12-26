@@ -879,6 +879,251 @@ async function topGaps(scope) {
   return { rows: rows.map((r) => ({ element: r.element, seafarers: r.below })) };
 }
 
+
+// ============================================================
+// SEAMILES & TRAINING ENGAGEMENT
+// ============================================================
+
+async function seamiles(scope) {
+    const params = withoutDates(scope);
+
+    const rows = await q(
+        `
+        ${fmiCombinedCte},
+
+        -- TOTAL CREW AND READINESS
+
+        crew_summary AS (
+            SELECT
+                COUNT(*)::int AS total_crew,
+
+                COUNT(*) FILTER (
+                    WHERE readiness_status = 'not_ready'
+                )::int AS not_ready_crew,
+
+                COUNT(*)::int AS readiness_total
+
+            FROM fmi_per_crew
+        ),
+
+        -- CREW ACTIVE IN LAST 15 DAYS
+
+        active_crew AS (
+            SELECT
+                COUNT(DISTINCT a.user_id)::int
+                    AS active_crew_last_15_days
+
+            FROM public.activity_logs a
+
+            JOIN fmi_crew u
+                ON u.user_id = a.user_id
+
+            WHERE a.occurred_at >=
+                NOW() - INTERVAL '15 days'
+
+            AND a.occurred_at <= NOW()
+        ),
+
+        -- PENDING ASSIGNED TRAINING
+
+        pending_training AS (
+            SELECT
+                COUNT(*)::int AS pending_training
+
+            FROM fmi_training_facts t
+
+            WHERE t.assigned IS TRUE
+
+            AND t.status IS DISTINCT FROM
+                'cancelled'
+
+            AND t.completion_status IS DISTINCT FROM
+                'completed'
+        ),
+
+        -- CREW COUNT PER SHIP
+
+        ship_crew_counts AS (
+            SELECT
+                ship_id,
+                company_id,
+                COUNT(*)::int AS crew_count
+
+            FROM fmi_crew
+
+            WHERE ship_id IS NOT NULL
+
+            GROUP BY
+                ship_id,
+                company_id
+        ),
+
+        -- MONTHLY SHIP EARNINGS
+
+        ship_earnings AS (
+            SELECT
+                s.ship_id,
+                s.ship_name,
+                s.company_id,
+                co.company_name,
+
+                COUNT(DISTINCT sl.user_id)::int
+                    AS earning_crew_count,
+
+                SUM(sl.seamiles)
+                    AS total_seamiles_earned
+
+            FROM public.seamiles_ledger sl
+
+            JOIN fmi_ships s
+                ON s.ship_id = sl.ship_id
+                AND s.company_id = sl.company_id
+
+            JOIN fmi_companies co
+                ON co.company_id = s.company_id
+
+            JOIN public.users u
+                ON u.user_id = sl.user_id
+
+            CROSS JOIN fmi_filter f
+
+            WHERE sl.seamiles > 0
+
+                AND u.role_id = 4
+
+                AND sl.created_at >= DATE_TRUNC(
+                    'month',
+                    NOW(),
+                    'Asia/Kolkata'
+                )
+
+                AND sl.created_at <= NOW()
+
+                AND (
+                    f.rank IS NULL
+                    OR LOWER(COALESCE(u.rank, '')) =
+                        LOWER(f.rank)
+                )
+
+                AND (
+                    f.crew_status IS NULL
+                    OR LOWER(COALESCE(u.status, '')) =
+                        LOWER(f.crew_status)
+                )
+
+                AND (
+                    NOT f.exclude_test
+                    OR COALESCE(u.is_test_user, false) = false
+                )
+
+            GROUP BY
+                s.ship_id,
+                s.ship_name,
+                s.company_id,
+                co.company_name
+        ),
+
+        -- SHIP LEADERBOARD RANKING
+
+        ranked_ships AS (
+            SELECT
+                ROW_NUMBER() OVER (
+                    ORDER BY
+                        se.total_seamiles_earned DESC,
+                        se.ship_id ASC
+                )::int AS rank,
+
+                se.ship_id,
+                se.ship_name,
+                se.company_id,
+                se.company_name,
+
+                COALESCE(
+                    sc.crew_count,
+                    0
+                ) AS crew_count,
+
+                se.earning_crew_count,
+                se.total_seamiles_earned
+
+            FROM ship_earnings se
+
+            LEFT JOIN ship_crew_counts sc
+                ON sc.ship_id = se.ship_id
+                AND sc.company_id = se.company_id
+        )
+
+        -- FINAL RESPONSE
+
+        SELECT
+            cs.total_crew,
+            ac.active_crew_last_15_days,
+            pt.pending_training,
+            cs.not_ready_crew,
+            cs.readiness_total,
+
+            (
+                SELECT COALESCE(
+                    SUM(total_seamiles_earned),
+                    0
+                )
+                FROM ship_earnings
+            ) AS earned_this_month,
+
+            (
+                SELECT COALESCE(
+                    JSONB_AGG(
+                        TO_JSONB(rs)
+                        ORDER BY rs.rank
+                    ),
+                    '[]'::jsonb
+                )
+
+                FROM ranked_ships rs
+
+                WHERE rs.rank <= 5
+
+            ) AS leaderboard
+
+        FROM crew_summary cs
+
+        CROSS JOIN active_crew ac
+
+        CROSS JOIN pending_training pt
+        `,
+        params
+    );
+
+    const data = rows[0];
+
+    return {
+        total_crew: Number(
+            data.total_crew
+        ),
+
+        active_crew_last_15_days: Number(
+            data.active_crew_last_15_days
+        ),
+
+        pending_training: Number(
+            data.pending_training
+        ),
+
+        not_ready_crew: Number(
+            data.not_ready_crew
+        ),
+
+        readiness_total: Number(
+            data.readiness_total
+        ),
+
+        earned_this_month: Number(
+            data.earned_this_month
+        ),
+
+        leaderboard: data.leaderboard || [],
+    };
+}
 // ------------------------------------------------------------
 // ROUTER ENTRY POINTS
 // ------------------------------------------------------------
@@ -897,6 +1142,7 @@ export const SECTIONS = {
   certificates,
   attention,
   topGaps,
+  seamiles,
 };
 
 export const getAnalyticsLiveSection = async (req, res) => {
