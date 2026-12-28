@@ -29,273 +29,812 @@ export const SEAMILES_TIERS = [
     },
 ];
 // ======================================================
+// SEAMILES RULE DETAILS
+// ======================================================
+
+const SEAMILES_RULE_DETAILS = {
+    TRAINING_COMPLETED: {
+        pillar: "Learn",
+        activity: "Complete a training course",
+        rule: "Once per user per course",
+        order: 1,
+    },
+
+    ASSESSMENT_PASSED: {
+        pillar: "Competency",
+        activity: "Pass a linked assessment",
+        rule: "Linked training must be completed",
+        order: 2,
+    },
+
+    CERTIFICATE_ISSUED: {
+        pillar: "Assurance",
+        activity: "Receive a certificate",
+        rule: "Once per issued certificate ID",
+        order: 3,
+    },
+
+    AI_USED: {
+        pillar: "Intelligence",
+        activity: "AI chatbot usage",
+        rule: "Deducted per recorded chatbot query",
+        order: 4,
+    },
+};
+
+// ======================================================
+// HTTP ERROR HELPER
+// ======================================================
+
+const createHttpError = (status, message) => {
+    const error = new Error(message);
+
+    error.status = status;
+
+    return error;
+};
+
+// ======================================================
+// RESOLVE COMPANY AND VALIDATE ACCESS
+// ======================================================
+
+const resolveSeaMilesCompany = async (
+    req,
+    requireEditAccess = false
+) => {
+    const userId = req.user?.user_id;
+
+    if (!userId) {
+        throw createHttpError(
+            401,
+            "User not authenticated"
+        );
+    }
+
+    // Fetch latest user information from database.
+
+    const result = await db.query(
+        `
+        SELECT
+            user_id,
+            role_id,
+            company_id
+        FROM public.users
+        WHERE user_id = $1
+        LIMIT 1
+        `,
+        [userId]
+    );
+
+    if (!result.rowCount) {
+        throw createHttpError(
+            401,
+            "User not found"
+        );
+    }
+
+    const user = result.rows[0];
+
+    const roleId = Number(user.role_id);
+
+    if (![1, 2, 3, 4].includes(roleId)) {
+        throw createHttpError(
+            403,
+            "Access denied"
+        );
+    }
+
+    const isSuperAdmin = roleId === 1;
+
+    const isAdmin = roleId === 2;
+
+    const canEdit = isSuperAdmin || isAdmin;
+
+    // ==================================================
+    // EDIT ACCESS VALIDATION
+    // ==================================================
+
+    if (requireEditAccess && !canEdit) {
+        throw createHttpError(
+            403,
+            "You are not allowed to modify SeaMiles rules"
+        );
+    }
+
+    // ==================================================
+    // VALIDATE REQUESTED COMPANY ID
+    // ==================================================
+
+    const rawCompanyId = req.query.companyId;
+
+    if (
+        rawCompanyId != null &&
+        typeof rawCompanyId !== "string"
+    ) {
+        throw createHttpError(
+            400,
+            "Invalid companyId"
+        );
+    }
+
+    const requestedCompanyId =
+        rawCompanyId?.trim().toLowerCase() || null;
+
+    const uuidPattern =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    if (
+        requestedCompanyId &&
+        !uuidPattern.test(requestedCompanyId)
+    ) {
+        throw createHttpError(
+            400,
+            "Invalid companyId"
+        );
+    }
+
+    let companyId = null;
+
+    // ==================================================
+    // SUPER ADMIN
+    // ==================================================
+
+    if (isSuperAdmin) {
+        companyId = requestedCompanyId;
+
+        // Superadmin must select a company before editing.
+
+        if (requireEditAccess && !companyId) {
+            throw createHttpError(
+                400,
+                "Please select a company"
+            );
+        }
+
+    } else {
+        // ==============================================
+        // ADMIN / SUBADMIN / CREW
+        // ==============================================
+
+        companyId = user.company_id
+            ? String(user.company_id).toLowerCase()
+            : null;
+
+        if (
+            requestedCompanyId &&
+            requestedCompanyId !== companyId
+        ) {
+            throw createHttpError(
+                403,
+                "You cannot access another company's SeaMiles rules"
+            );
+        }
+
+        if (isAdmin && !companyId) {
+            throw createHttpError(
+                403,
+                "No company assigned to this administrator"
+            );
+        }
+    }
+
+    // ==================================================
+    // VALIDATE COMPANY EXISTS
+    // ==================================================
+
+    if (companyId) {
+        const companyResult = await db.query(
+            `
+            SELECT company_id
+            FROM public.company
+            WHERE company_id = $1
+            LIMIT 1
+            `,
+            [companyId]
+        );
+
+        if (!companyResult.rowCount) {
+            throw createHttpError(
+                404,
+                "Company not found"
+            );
+        }
+    }
+
+    return {
+        userId,
+        roleId,
+        companyId,
+        canEdit: canEdit && Boolean(companyId),
+    };
+};
+
+// ======================================================
+// GET COMPANY-WISE SEAMILES RULES
+// ======================================================
+
+export const getSeaMilesRules = async (req, res) => {
+    try {
+        const {
+            companyId,
+            canEdit,
+        } = await resolveSeaMilesCompany(req);
+
+        // Fetch effective earning rules.
+
+        const result = await db.query(
+            `
+            SELECT
+                d.event_type,
+
+                COALESCE(
+                    c.seamiles,
+                    d.seamiles
+                ) AS seamiles,
+
+                d.seamiles AS default_seamiles,
+
+                CASE
+                    WHEN c.rule_id IS NOT NULL
+                    THEN 'COMPANY'
+                    ELSE 'DEFAULT'
+                END AS source,
+
+                COALESCE(
+                    c.updated_at,
+                    d.updated_at
+                ) AS updated_at,
+
+                COALESCE(
+                    c.updated_by,
+                    d.updated_by
+                ) AS updated_by
+
+            FROM public.seamiles_rules d
+
+            LEFT JOIN public.seamiles_rules c
+                ON c.event_type = d.event_type
+                AND c.company_id = $1::uuid
+
+            WHERE d.company_id IS NULL
+            `,
+            [companyId]
+        );
+
+        // Format response.
+
+        const rules = result.rows
+            .map((row) => ({
+                event_type: row.event_type,
+
+                pillar:
+                    SEAMILES_RULE_DETAILS[
+                        row.event_type
+                    ].pillar,
+
+                activity:
+                    SEAMILES_RULE_DETAILS[
+                        row.event_type
+                    ].activity,
+
+                rule:
+                    SEAMILES_RULE_DETAILS[
+                        row.event_type
+                    ].rule,
+
+                seamiles: Number(
+                    row.seamiles
+                ),
+
+                default_seamiles: Number(
+                    row.default_seamiles
+                ),
+
+                source: row.source,
+
+                updated_at: row.updated_at,
+
+                ...(canEdit
+                    ? { updated_by: row.updated_by }
+                    : {}),
+            }))
+            .sort(
+                (a, b) =>
+                    SEAMILES_RULE_DETAILS[
+                        a.event_type
+                    ].order -
+
+                    SEAMILES_RULE_DETAILS[
+                        b.event_type
+                    ].order
+            );
+
+        return res.status(200).json({
+            success: true,
+
+            company_id: companyId,
+
+            can_edit: canEdit,
+
+            data: rules,
+        });
+
+    } catch (error) {
+        console.error(
+            "getSeaMilesRules error:",
+            error
+        );
+
+        return res.status(
+            error.status || 500
+        ).json({
+            success: false,
+
+            message: error.status
+                ? error.message
+                : "Failed to fetch SeaMiles rules",
+        });
+    }
+};
+// ======================================================
+// GET USER COMPANY AND SHIP
+// ======================================================
+
+const getSeaMilesUserScope = async (client, userId) => {
+    const result = await client.query(
+        `
+        SELECT
+            company_id,
+            ship_id
+        FROM public.users
+        WHERE user_id = $1
+        LIMIT 1
+        `,
+        [userId]
+    );
+
+    return result.rows[0] ?? null;
+};
+
+// ======================================================
+// GET COMPANY-SPECIFIC SEAMILES AMOUNT
+// Falls back to default if company rule is unavailable.
+// ======================================================
+
+const getSeaMilesAmount = async (
+    client,
+    companyId,
+    eventType
+) => {
+    const result = await client.query(
+        `
+        SELECT
+            seamiles
+        FROM public.seamiles_rules
+        WHERE event_type = $1
+          AND (
+              company_id = $2::uuid
+              OR company_id IS NULL
+          )
+        ORDER BY
+            (company_id IS NOT NULL) DESC
+        LIMIT 1
+        `,
+        [
+            eventType,
+            companyId ?? null,
+        ]
+    );
+
+    if (!result.rowCount) {
+        throw new Error(
+            `SeaMiles rule not configured for ${eventType}`
+        );
+    }
+
+    return result.rows[0].seamiles;
+};
+// ======================================================
 // SEAMILES CONTROLLER
 // ======================================================
 
 // +0.5 SeaMiles when training/course is completed
+// ======================================================
+// AWARD SEAMILES WHEN TRAINING IS COMPLETED
+// ======================================================
+
 export const awardTrainingSeaMiles = async (
-  client,
-  userId,
-  courseId
+    client,
+    userId,
+    courseId
 ) => {
-  const result = await client.query(
-    `
-    SELECT
-      c.company_id,
-      c.ship_id
-    FROM courses c
-    INNER JOIN course_completion_history cch
-      ON cch.course_id = c.id
-    WHERE cch.user_id = $1
-      AND cch.course_id = $2
-      AND c.deleted_at IS NULL
-    LIMIT 1
-    `,
-    [userId, courseId]
-  );
+    // Verify that the training has been completed.
 
-  if (!result.rowCount) {
-    return;
-  }
+    const result = await client.query(
+        `
+        SELECT 1
+        FROM public.courses c
 
-  const { company_id, ship_id } = result.rows[0];
+        INNER JOIN public.course_completion_history cch
+            ON cch.course_id = c.id
 
-  await client.query(
-    `
-    INSERT INTO seamiles_ledger (
-      user_id,
-      company_id,
-      ship_id,
-      event_type,
-      seamiles,
-      reference_id,
-      reference_type
-    )
-    VALUES (
-      $1,
-      $2,
-      $3,
-      'TRAINING_COMPLETED',
-      0.50,
-      $4,
-      'COURSE'
-    )
-    ON CONFLICT DO NOTHING
-    `,
-    [
-      userId,
-      company_id,
-      ship_id,
-      String(courseId),
-    ]
-  );
+        WHERE cch.user_id = $1
+          AND cch.course_id = $2
+          AND c.deleted_at IS NULL
+
+        LIMIT 1
+        `,
+        [
+            userId,
+            courseId,
+        ]
+    );
+
+    if (!result.rowCount) {
+        return;
+    }
+
+    // Get recipient's company and ship.
+
+    const user = await getSeaMilesUserScope(
+        client,
+        userId
+    );
+
+    if (!user) {
+        return;
+    }
+
+    const {
+        company_id,
+        ship_id,
+    } = user;
+
+    // Get configured training SeaMiles.
+
+    const seamiles = await getSeaMilesAmount(
+        client,
+        company_id,
+        "TRAINING_COMPLETED"
+    );
+
+    // Award SeaMiles.
+
+    await client.query(
+        `
+        INSERT INTO public.seamiles_ledger (
+            user_id,
+            company_id,
+            ship_id,
+            event_type,
+            seamiles,
+            reference_id,
+            reference_type
+        )
+
+        VALUES (
+            $1,
+            $2,
+            $3,
+            'TRAINING_COMPLETED',
+            $4,
+            $5,
+            'COURSE'
+        )
+
+        ON CONFLICT DO NOTHING
+        `,
+        [
+            userId,
+            company_id,
+            ship_id,
+            seamiles,
+            String(courseId),
+        ]
+    );
 };
 
 
 // +0.5 SeaMiles when linked assessment is passed
+// ======================================================
+// AWARD SEAMILES WHEN LINKED ASSESSMENT IS PASSED
+// ======================================================
+
 export const awardAssessmentSeaMiles = async (
-  client,
-  userId,
-  assessmentId
+    client,
+    userId,
+    assessmentId
 ) => {
-  // Get assessment + linked training
-  const assessmentResult = await client.query(
-    `
-    SELECT
-      a.assessment_id,
-      a.training_id,
-      a.company_id,
-      a.ship_id
-    FROM assessments a
-    WHERE a.assessment_id = $1
-      AND COALESCE(a.is_deleted, false) = false
-    LIMIT 1
-    `,
-    [assessmentId]
-  );
+    // Get assessment and linked training.
 
-  if (!assessmentResult.rowCount) {
-    return;
-  }
+    const assessmentResult = await client.query(
+        `
+        SELECT
+            a.assessment_id,
+            a.training_id
+        FROM public.assessments a
 
-  const assessment = assessmentResult.rows[0];
+        WHERE a.assessment_id = $1
+          AND COALESCE(a.is_deleted, false) = false
 
-  // Standalone assessment = NO SeaMiles
-  if (!assessment.training_id) {
-    return;
-  }
+        LIMIT 1
+        `,
+        [assessmentId]
+    );
 
-  // Training must be completed
-  const completionResult = await client.query(
-    `
-    SELECT 1
-    FROM course_completion_history
-    WHERE user_id = $1
-      AND course_id = $2
-    LIMIT 1
-    `,
-    [userId, assessment.training_id]
-  );
+    if (!assessmentResult.rowCount) {
+        return;
+    }
 
-  if (!completionResult.rowCount) {
-    return;
-  }
+    const assessment = assessmentResult.rows[0];
 
-  await client.query(
-    `
-    INSERT INTO seamiles_ledger (
-      user_id,
-      company_id,
-      ship_id,
-      event_type,
-      seamiles,
-      reference_id,
-      reference_type
-    )
-    VALUES (
-      $1,
-      $2,
-      $3,
-      'ASSESSMENT_PASSED',
-      0.50,
-      $4,
-      'ASSESSMENT'
-    )
-    ON CONFLICT DO NOTHING
-    `,
-    [
-      userId,
-      assessment.company_id,
-      assessment.ship_id,
-      String(assessmentId),
-    ]
-  );
+    // Standalone assessment earns no SeaMiles.
+
+    if (!assessment.training_id) {
+        return;
+    }
+
+    // Linked training must be completed.
+
+    const completionResult = await client.query(
+        `
+        SELECT 1
+        FROM public.course_completion_history
+
+        WHERE user_id = $1
+          AND course_id = $2
+
+        LIMIT 1
+        `,
+        [
+            userId,
+            assessment.training_id,
+        ]
+    );
+
+    if (!completionResult.rowCount) {
+        return;
+    }
+
+    // Get recipient's company and ship.
+
+    const user = await getSeaMilesUserScope(
+        client,
+        userId
+    );
+
+    if (!user) {
+        return;
+    }
+
+    const {
+        company_id,
+        ship_id,
+    } = user;
+
+    // Get configured assessment SeaMiles.
+
+    const seamiles = await getSeaMilesAmount(
+        client,
+        company_id,
+        "ASSESSMENT_PASSED"
+    );
+
+    // Award SeaMiles.
+
+    await client.query(
+        `
+        INSERT INTO public.seamiles_ledger (
+            user_id,
+            company_id,
+            ship_id,
+            event_type,
+            seamiles,
+            reference_id,
+            reference_type
+        )
+
+        VALUES (
+            $1,
+            $2,
+            $3,
+            'ASSESSMENT_PASSED',
+            $4,
+            $5,
+            'ASSESSMENT'
+        )
+
+        ON CONFLICT DO NOTHING
+        `,
+        [
+            userId,
+            company_id,
+            ship_id,
+            seamiles,
+            String(assessmentId),
+        ]
+    );
 };
 
 
 // +1 SeaMile when certificate is generated
+// ======================================================
+// AWARD SEAMILES WHEN CERTIFICATE IS ISSUED
+// ======================================================
+
 export const awardCertificateSeaMiles = async (
-  client,
-  userId,
-  certificateId
+    client,
+    userId,
+    certificateId
 ) => {
-  const certificateResult = await client.query(
-    `
-    SELECT
-      certificate_id,
-      company_id,
-      ship_id,
-      course_id,
-      assessment_id,
-      issue_date
-    FROM certificates
-    WHERE certificate_id = $1
-      AND user_id = $2
-    LIMIT 1
-    `,
-    [
-      certificateId,
-      userId,
-    ]
-  );
+    // Get certificate information.
 
-  if (!certificateResult.rowCount) {
-    return;
-  }
+    const certificateResult = await client.query(
+        `
+        SELECT
+            certificate_id,
+            course_id,
+            assessment_id,
+            issue_date
+        FROM public.certificates
 
-  const certificate = certificateResult.rows[0];
+        WHERE certificate_id = $1
+          AND user_id = $2
 
-  // Certificate must actually be issued
-  if (!certificate.issue_date) {
-    return;
-  }
+        LIMIT 1
+        `,
+        [
+            certificateId,
+            userId,
+        ]
+    );
 
-  await client.query(
-    `
-    INSERT INTO seamiles_ledger (
-      user_id,
-      company_id,
-      ship_id,
-      event_type,
-      seamiles,
-      reference_id,
-      reference_type,
-      metadata
-    )
-    VALUES (
-      $1,
-      $2,
-      $3,
-      'CERTIFICATE_ISSUED',
-      1.00,
-      $4,
-      'CERTIFICATE',
-      $5
-    )
-    ON CONFLICT DO NOTHING
-    `,
-    [
-      userId,
-      certificate.company_id,
-      certificate.ship_id,
-      String(certificateId),
-      JSON.stringify({
-        course_id: certificate.course_id,
-        assessment_id: certificate.assessment_id,
-      }),
-    ]
-  );
+    if (!certificateResult.rowCount) {
+        return;
+    }
+
+    const certificate = certificateResult.rows[0];
+
+    // Certificate must actually be issued.
+
+    if (!certificate.issue_date) {
+        return;
+    }
+
+    // Get recipient's company and ship.
+
+    const user = await getSeaMilesUserScope(
+        client,
+        userId
+    );
+
+    if (!user) {
+        return;
+    }
+
+    const {
+        company_id,
+        ship_id,
+    } = user;
+
+    // Get configured certificate SeaMiles.
+
+    const seamiles = await getSeaMilesAmount(
+        client,
+        company_id,
+        "CERTIFICATE_ISSUED"
+    );
+
+    // Award SeaMiles.
+
+    await client.query(
+        `
+        INSERT INTO public.seamiles_ledger (
+            user_id,
+            company_id,
+            ship_id,
+            event_type,
+            seamiles,
+            reference_id,
+            reference_type,
+            metadata
+        )
+
+        VALUES (
+            $1,
+            $2,
+            $3,
+            'CERTIFICATE_ISSUED',
+            $4,
+            $5,
+            'CERTIFICATE',
+            $6
+        )
+
+        ON CONFLICT DO NOTHING
+        `,
+        [
+            userId,
+            company_id,
+            ship_id,
+            seamiles,
+            String(certificateId),
+
+            JSON.stringify({
+                course_id: certificate.course_id,
+                assessment_id: certificate.assessment_id,
+            }),
+        ]
+    );
 };
 
-export const awardAIUsageSeaMiles = async (client, userId) => {
-  const userResult = await client.query(
-    `
-    SELECT
-      company_id,
-      ship_id
-    FROM users
-    WHERE user_id = $1
-    LIMIT 1
-    `,
-    [userId]
-  );
+// ======================================================
+// DEDUCT SEAMILES FOR AI CHATBOT USAGE
+// ======================================================
 
-  if (!userResult.rowCount) {
-    return;
-  }
+export const awardAIUsageSeaMiles = async (
+    client,
+    userId
+) => {
+    // Get recipient's company and ship.
 
-  const { company_id, ship_id } = userResult.rows[0];
+    const user = await getSeaMilesUserScope(
+        client,
+        userId
+    );
 
-  await client.query(
-    `
-    INSERT INTO seamiles_ledger (
-      user_id,
-      company_id,
-      ship_id,
-      event_type,
-      seamiles,
-      reference_type,
-      metadata
-    )
-    VALUES (
-      $1,
-      $2,
-      $3,
-      'AI_USED',
-      -1.00,
-      'AI_USAGE',
-      $4
-    )
-    `,
-    [
-      userId,
-      company_id,
-      ship_id,
-      JSON.stringify({
-        action: "chatbot_query"
-      })
-    ]
-  );
+    if (!user) {
+        return;
+    }
+
+    const {
+        company_id,
+        ship_id,
+    } = user;
+
+    // Get configured AI usage deduction.
+
+    const seamiles = await getSeaMilesAmount(
+        client,
+        company_id,
+        "AI_USED"
+    );
+
+    // Deduct SeaMiles for recorded AI usage.
+
+    await client.query(
+        `
+        INSERT INTO public.seamiles_ledger (
+            user_id,
+            company_id,
+            ship_id,
+            event_type,
+            seamiles,
+            reference_type,
+            metadata
+        )
+
+        VALUES (
+            $1,
+            $2,
+            $3,
+            'AI_USED',
+            $4,
+            'AI_USAGE',
+            $5
+        )
+        `,
+        [
+            userId,
+            company_id,
+            ship_id,
+            seamiles,
+
+            JSON.stringify({
+                action: "chatbot_query",
+            }),
+        ]
+    );
 };
 
 // =====================================================
@@ -856,6 +1395,219 @@ export const getMySeaMilesWallet = async (req, res) => {
         return res.status(500).json({
             success: false,
             message: "Failed to fetch SeaMiles wallet",
+        });
+    }
+};
+
+// ======================================================
+// UPDATE COMPANY-WISE SEAMILES RULE
+// SUPER ADMIN AND ADMIN ONLY
+// ======================================================
+
+export const updateSeaMilesRule = async (req, res) => {
+    try {
+        const {
+            userId,
+            companyId,
+        } = await resolveSeaMilesCompany(
+            req,
+            true
+        );
+
+        // ==================================================
+        // VALIDATE EVENT TYPE
+        // ==================================================
+
+        const eventType = String(
+            req.params.eventType ?? ""
+        )
+            .trim()
+            .toUpperCase();
+
+        if (
+            !Object.prototype.hasOwnProperty.call(
+                SEAMILES_RULE_DETAILS,
+                eventType
+            )
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid SeaMiles event type",
+            });
+        }
+
+        // ==================================================
+        // VALIDATE SEAMILES AMOUNT
+        // ==================================================
+
+        const rawValue = req.body?.seamiles;
+
+        if (
+            typeof rawValue !== "number" &&
+            typeof rawValue !== "string"
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "SeaMiles must be a valid number",
+            });
+        }
+
+        const value = String(rawValue).trim();
+
+        if (
+            !/^-?\d{1,8}(\.\d{1,2})?$/.test(value)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message:
+                    "SeaMiles must have a maximum of two decimal places",
+            });
+        }
+
+        const seamiles = Number(value);
+
+        if (
+            !Number.isFinite(seamiles) ||
+            Math.abs(seamiles) > 99999999.99
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid SeaMiles amount",
+            });
+        }
+
+        // ==================================================
+        // VALIDATE AI DEDUCTION
+        // ==================================================
+
+        if (
+            eventType === "AI_USED" &&
+            seamiles >= 0
+        ) {
+            return res.status(400).json({
+                success: false,
+                message:
+                    "AI usage must have a negative SeaMiles value",
+            });
+        }
+
+        // ==================================================
+        // VALIDATE POSITIVE EARNING ACTIVITIES
+        // ==================================================
+
+        if (
+            eventType !== "AI_USED" &&
+            seamiles <= 0
+        ) {
+            return res.status(400).json({
+                success: false,
+                message:
+                    "Earning activities must have a positive SeaMiles value",
+            });
+        }
+
+        // ==================================================
+        // INSERT OR UPDATE COMPANY RULE
+        // ==================================================
+
+        const result = await db.query(
+            `
+            INSERT INTO public.seamiles_rules (
+                company_id,
+                event_type,
+                seamiles,
+                updated_by,
+                updated_at
+            )
+
+            VALUES (
+                $1,
+                $2,
+                $3,
+                $4,
+                NOW()
+            )
+
+            ON CONFLICT (
+                company_id,
+                event_type
+            )
+
+            WHERE company_id IS NOT NULL
+
+            DO UPDATE SET
+                seamiles = EXCLUDED.seamiles,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = NOW()
+
+            RETURNING
+                rule_id,
+                company_id,
+                event_type,
+                seamiles,
+                updated_by,
+                updated_at
+            `,
+            [
+                companyId,
+                eventType,
+                value,
+                userId,
+            ]
+        );
+
+        const rule = result.rows[0];
+
+        // ==================================================
+        // RETURN RESPONSE
+        // ==================================================
+
+        return res.status(200).json({
+            success: true,
+
+            message:
+                "SeaMiles rule updated successfully",
+
+            data: {
+                ...rule,
+
+                seamiles: Number(
+                    rule.seamiles
+                ),
+
+                pillar:
+                    SEAMILES_RULE_DETAILS[
+                        eventType
+                    ].pillar,
+
+                activity:
+                    SEAMILES_RULE_DETAILS[
+                        eventType
+                    ].activity,
+
+                rule:
+                    SEAMILES_RULE_DETAILS[
+                        eventType
+                    ].rule,
+
+                source: "COMPANY",
+            },
+        });
+
+    } catch (error) {
+        console.error(
+            "updateSeaMilesRule error:",
+            error
+        );
+
+        return res.status(
+            error.status || 500
+        ).json({
+            success: false,
+
+            message: error.status
+                ? error.message
+                : "Failed to update SeaMiles rule",
         });
     }
 };
