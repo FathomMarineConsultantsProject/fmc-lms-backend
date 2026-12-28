@@ -91,7 +91,9 @@ const resolveSeaMilesCompany = async (
         );
     }
 
-    // Fetch latest user information from database.
+    // ==================================================
+    // FETCH CURRENT USER
+    // ==================================================
 
     const result = await db.query(
         `
@@ -128,13 +130,15 @@ const resolveSeaMilesCompany = async (
 
     const isAdmin = roleId === 2;
 
-    const canEdit = isSuperAdmin || isAdmin;
-
     // ==================================================
-    // EDIT ACCESS VALIDATION
+    // VALIDATE EDIT ACCESS
     // ==================================================
 
-    if (requireEditAccess && !canEdit) {
+    if (
+        requireEditAccess &&
+        !isSuperAdmin &&
+        !isAdmin
+    ) {
         throw createHttpError(
             403,
             "You are not allowed to modify SeaMiles rules"
@@ -142,7 +146,7 @@ const resolveSeaMilesCompany = async (
     }
 
     // ==================================================
-    // VALIDATE REQUESTED COMPANY ID
+    // VALIDATE REQUESTED COMPANY
     // ==================================================
 
     const rawCompanyId = req.query.companyId;
@@ -176,22 +180,18 @@ const resolveSeaMilesCompany = async (
     let companyId = null;
 
     // ==================================================
-    // SUPER ADMIN
+    // SUPERADMIN
     // ==================================================
 
     if (isSuperAdmin) {
+
+        // NULL means global default rules.
+        // UUID means company-specific rules.
+
         companyId = requestedCompanyId;
 
-        // Superadmin must select a company before editing.
-
-        if (requireEditAccess && !companyId) {
-            throw createHttpError(
-                400,
-                "Please select a company"
-            );
-        }
-
     } else {
+
         // ==============================================
         // ADMIN / SUBADMIN / CREW
         // ==============================================
@@ -199,6 +199,8 @@ const resolveSeaMilesCompany = async (
         companyId = user.company_id
             ? String(user.company_id).toLowerCase()
             : null;
+
+        // Prevent access to another company.
 
         if (
             requestedCompanyId &&
@@ -209,6 +211,8 @@ const resolveSeaMilesCompany = async (
                 "You cannot access another company's SeaMiles rules"
             );
         }
+
+        // Company administrators cannot modify global rules.
 
         if (isAdmin && !companyId) {
             throw createHttpError(
@@ -241,11 +245,19 @@ const resolveSeaMilesCompany = async (
         }
     }
 
+    // ==================================================
+    // FINAL PERMISSIONS
+    // ==================================================
+
+    const canEdit =
+        isSuperAdmin ||
+        (isAdmin && Boolean(companyId));
+
     return {
         userId,
         roleId,
         companyId,
-        canEdit: canEdit && Boolean(companyId),
+        canEdit,
     };
 };
 
@@ -1404,15 +1416,35 @@ export const getMySeaMilesWallet = async (req, res) => {
 // SUPER ADMIN AND ADMIN ONLY
 // ======================================================
 
+// ======================================================
+// UPDATE GLOBAL OR COMPANY-SPECIFIC SEAMILES RULE
+// SUPERADMIN AND ADMIN ONLY
+// ======================================================
+
 export const updateSeaMilesRule = async (req, res) => {
     try {
         const {
             userId,
+            roleId,
             companyId,
         } = await resolveSeaMilesCompany(
             req,
             true
         );
+
+        // ==================================================
+        // GLOBAL RULE ACCESS
+        // ==================================================
+
+        const isGlobalRule = companyId === null;
+
+        if (isGlobalRule && roleId !== 1) {
+            return res.status(403).json({
+                success: false,
+                message:
+                    "Only Superadmin can update global SeaMiles rules",
+            });
+        }
 
         // ==================================================
         // VALIDATE EVENT TYPE
@@ -1506,57 +1538,110 @@ export const updateSeaMilesRule = async (req, res) => {
             });
         }
 
+        let result;
+
         // ==================================================
-        // INSERT OR UPDATE COMPANY RULE
+        // UPDATE GLOBAL DEFAULT RULE
+        // SUPERADMIN ONLY
         // ==================================================
 
-        const result = await db.query(
-            `
-            INSERT INTO public.seamiles_rules (
-                company_id,
-                event_type,
-                seamiles,
-                updated_by,
-                updated_at
-            )
+        if (isGlobalRule) {
 
-            VALUES (
-                $1,
-                $2,
-                $3,
-                $4,
-                NOW()
-            )
+            result = await db.query(
+                `
+                UPDATE public.seamiles_rules
 
-            ON CONFLICT (
-                company_id,
-                event_type
-            )
+                SET
+                    seamiles = $2,
+                    updated_by = $3,
+                    updated_at = NOW()
 
-            WHERE company_id IS NOT NULL
+                WHERE company_id IS NULL
+                  AND event_type = $1
 
-            DO UPDATE SET
-                seamiles = EXCLUDED.seamiles,
-                updated_by = EXCLUDED.updated_by,
-                updated_at = NOW()
+                RETURNING
+                    rule_id,
+                    company_id,
+                    event_type,
+                    seamiles,
+                    updated_by,
+                    updated_at
+                `,
+                [
+                    eventType,
+                    value,
+                    userId,
+                ]
+            );
 
-            RETURNING
-                rule_id,
-                company_id,
-                event_type,
-                seamiles,
-                updated_by,
-                updated_at
-            `,
-            [
-                companyId,
-                eventType,
-                value,
-                userId,
-            ]
-        );
+            // The four global rules should already exist.
+
+            if (!result.rowCount) {
+                return res.status(404).json({
+                    success: false,
+                    message:
+                        "Global SeaMiles rule is not configured",
+                });
+            }
+
+        } else {
+
+            // ==============================================
+            // INSERT OR UPDATE COMPANY-SPECIFIC RULE
+            // SUPERADMIN OR COMPANY ADMIN
+            // ==============================================
+
+            result = await db.query(
+                `
+                INSERT INTO public.seamiles_rules (
+                    company_id,
+                    event_type,
+                    seamiles,
+                    updated_by,
+                    updated_at
+                )
+
+                VALUES (
+                    $1,
+                    $2,
+                    $3,
+                    $4,
+                    NOW()
+                )
+
+                ON CONFLICT (
+                    company_id,
+                    event_type
+                )
+
+                WHERE company_id IS NOT NULL
+
+                DO UPDATE SET
+                    seamiles = EXCLUDED.seamiles,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = NOW()
+
+                RETURNING
+                    rule_id,
+                    company_id,
+                    event_type,
+                    seamiles,
+                    updated_by,
+                    updated_at
+                `,
+                [
+                    companyId,
+                    eventType,
+                    value,
+                    userId,
+                ]
+            );
+        }
 
         const rule = result.rows[0];
+
+        const ruleDetails =
+            SEAMILES_RULE_DETAILS[eventType];
 
         // ==================================================
         // RETURN RESPONSE
@@ -1565,36 +1650,29 @@ export const updateSeaMilesRule = async (req, res) => {
         return res.status(200).json({
             success: true,
 
-            message:
-                "SeaMiles rule updated successfully",
+            message: isGlobalRule
+                ? "Global SeaMiles rule updated successfully"
+                : "Company SeaMiles rule updated successfully",
 
             data: {
                 ...rule,
 
-                seamiles: Number(
-                    rule.seamiles
-                ),
+                seamiles: Number(rule.seamiles),
 
-                pillar:
-                    SEAMILES_RULE_DETAILS[
-                        eventType
-                    ].pillar,
+                pillar: ruleDetails.pillar,
 
-                activity:
-                    SEAMILES_RULE_DETAILS[
-                        eventType
-                    ].activity,
+                activity: ruleDetails.activity,
 
-                rule:
-                    SEAMILES_RULE_DETAILS[
-                        eventType
-                    ].rule,
+                rule: ruleDetails.rule,
 
-                source: "COMPANY",
+                source: isGlobalRule
+                    ? "DEFAULT"
+                    : "COMPANY",
             },
         });
 
     } catch (error) {
+
         console.error(
             "updateSeaMilesRule error:",
             error
