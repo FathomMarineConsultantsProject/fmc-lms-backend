@@ -22,6 +22,7 @@ import {
   fmiSendError,
   fmiError,
   fmiCombinedCte,
+  fmiMatrixCombinedCte,
   fmiMatrixDomainValuesSql,
 } from "./analyticsController.js";
 import { PILLARS, PILLAR_REQUIRED, TRAINING_TARGET } from "../config/pillarConfig.js";
@@ -30,6 +31,20 @@ import { SEAMILES_TIERS } from "./seamilesController.js";
 // ------------------------------------------------------------
 // helpers
 // ------------------------------------------------------------
+
+// ============================================================
+// SELECT ANALYTICS DATA SOURCE
+// ============================================================
+
+const getPillarCombinedCte = (scope) => {
+
+  return scope?.matrixPillars === true
+
+    ? fmiMatrixCombinedCte
+
+    : fmiCombinedCte;
+
+};
 const pct = (n, d, digits = 1) =>
   d > 0 ? Number(((100 * n) / d).toFixed(digits)) : null;
 
@@ -245,282 +260,7 @@ function buildMatrixRankRow({
 
 }
 
-// ============================================================
-// COMPETENCY MATRIX - RANKS AND DEPARTMENTS
-// ============================================================
 
-export async function getMatrixRanksData(scope) {
-
-  // Reuse existing rank aggregation query
-  const rows = await rankSums(scope);
-
-  const rankMap = new Map();
-  const departmentMap = new Map();
-
-  // ========================================================
-  // NORMALIZE AND MERGE RANKS
-  // ========================================================
-
-  for (const row of rows) {
-
-    const rankKey = normalizeMatrixRank(row.rank);
-
-    if (!rankMap.has(rankKey)) {
-
-      rankMap.set(rankKey, {
-
-        sums: {},
-
-        variants: new Set()
-
-      });
-
-    }
-
-    const entry = rankMap.get(rankKey);
-
-    entry.sums = addSums(entry.sums, row);
-
-    if (row.rank != null) {
-      entry.variants.add(row.rank);
-    }
-
-  }
-
-  // ========================================================
-  // BUILD INDIVIDUAL RANK ROWS
-  // ========================================================
-
-  const rankRows = [];
-
-  for (const [rankKey, entry] of rankMap.entries()) {
-
-    const rankName = formatMatrixRank(rankKey);
-
-    const rankVariants = [...entry.variants];
-
-    // Reuse existing department classification
-    let department = departmentOf(rankName) || "Other";
-
-    // Try original rank text if normalized rank is unclassified
-    if (department === "Other") {
-
-      for (const variant of rankVariants) {
-
-        const classified = departmentOf(variant);
-
-        if (classified && classified !== "Other") {
-          department = classified;
-          break;
-        }
-
-      }
-
-    }
-
-    // ======================================================
-    // AGGREGATE DEPARTMENT SUMS
-    // ======================================================
-
-    departmentMap.set(
-
-      department,
-
-      addSums(
-        departmentMap.get(department) || {},
-        entry.sums
-      )
-
-    );
-
-    // ======================================================
-    // CREATE RANK ROW
-    // ======================================================
-
-    rankRows.push(
-
-      buildMatrixRankRow({
-
-        key: `rank:${rankKey}`,
-
-        name: rankName,
-
-        sums: entry.sums,
-
-        rowType: "rank",
-
-        department,
-
-        rankVariants
-
-      })
-
-    );
-
-  }
-
-  // ========================================================
-  // BUILD DEPARTMENT SUMMARY ROWS
-  // ========================================================
-
-  const departmentRows = Array.from(
-    departmentMap.entries()
-  ).map(([department, sums]) =>
-
-    buildMatrixRankRow({
-
-      key: `department:${department.toLowerCase()}`,
-
-      name: department,
-
-      sums,
-
-      rowType: "department",
-
-      department
-
-    })
-
-  );
-
-  // ========================================================
-  // SORT DEPARTMENTS
-  // ========================================================
-
-  const departmentOrder = {
-
-    deck: 1,
-
-    engine: 2,
-
-    catering: 3,
-
-    other: 4
-
-  };
-
-  departmentRows.sort((a, b) => {
-
-    const orderA =
-      departmentOrder[a.name.toLowerCase()] ?? 99;
-
-    const orderB =
-      departmentOrder[b.name.toLowerCase()] ?? 99;
-
-    return orderA - orderB;
-
-  });
-
-  // ========================================================
-  // SORT RANKS
-  // ========================================================
-
-  const rankOrder = {
-
-    "master": 1,
-    "chief officer": 2,
-    "2nd officer": 3,
-    "3rd officer": 4,
-    "cadet": 5,
-    "deck cadet": 6,
-    "bosun": 7,
-    "ab": 8,
-    "os": 9,
-
-    "chief engineer": 10,
-    "2nd engineer": 11,
-    "3rd engineer": 12,
-    "4th engineer": 13,
-    "electrician": 14,
-    "eto": 15,
-    "fitter": 16,
-    "oiler": 17,
-    "wiper": 18,
-    "engine cadet": 19,
-
-    "cook": 20,
-    "steward": 21
-
-  };
-
-  rankRows.sort((a, b) => {
-
-    const keyA = normalizeMatrixRank(a.name);
-    const keyB = normalizeMatrixRank(b.name);
-
-    const orderA = rankOrder[keyA] ?? 999;
-    const orderB = rankOrder[keyB] ?? 999;
-
-    return (
-      orderA - orderB ||
-      a.name.localeCompare(b.name)
-    );
-
-  });
-
-  // ========================================================
-  // TOTAL CREW
-  // ========================================================
-
-  const totalCrew = rankRows.reduce(
-    (total, row) => total + row.crew,
-    0
-  );
-
-  // ========================================================
-  // FINAL RESPONSE
-  // ========================================================
-
-  return {
-
-    total_crew: totalCrew,
-
-    total_ranks: rankRows.length,
-
-    pillars: PILLARS,
-
-    departments: departmentRows,
-
-    ranks: rankRows,
-
-    display_modes: [
-      "level",
-      "percent"
-    ],
-
-    scale: "1 to 4, calculated as 1 + 3 x pillar percent / 100",
-
-    legend: [
-
-      {
-        level: 4,
-        label: "Expert",
-        rule: "3.5 and above"
-      },
-
-      {
-        level: 3,
-        label: "Proficient",
-        rule: "3.0 to below 3.5"
-      },
-
-      {
-        level: 2,
-        label: "Developing",
-        rule: "2.5 to below 3.0"
-      },
-
-      {
-        level: 1,
-        label: "Gap",
-        rule: "Below 2.5"
-      }
-
-    ]
-
-  };
-
-}
 // One row of sums -> pillar scores and index.
 function pillarsFromSums(s) {
   const pillars = {
@@ -735,22 +475,35 @@ async function incidentRequests(scope) {
 }
 
 // Pillar values as of given dates (used for "now", "last month" and trends).
+// ============================================================
+// HISTORICAL PILLAR VALUES
+// ============================================================
+
 async function pillarsAsOf(scope, dates) {
+
   const params = [
+
     ...withoutDates(scope),
-    dates,
+
+    dates
+
   ];
 
   const rows = await q(
+
     `
-    ${fmiCombinedCte},
+    ${getPillarCombinedCte(scope)},
 
     d AS (
+
       SELECT x::date AS d
+
       FROM unnest($9::date[]) AS x
+
     )
 
     SELECT
+
       TO_CHAR(d.d, 'YYYY-MM-DD') AS as_of,
 
       -- ================================================
@@ -758,18 +511,29 @@ async function pillarsAsOf(scope, dates) {
       -- ================================================
 
       (
+
         SELECT COUNT(*)
+
         FROM fmi_training_facts t
+
         WHERE t.status <> 'cancelled'
+
           AND t.completion_status = 'completed'
+
           AND t.completed_at::date <= d.d
+
       )::int AS tc,
 
       (
+
         SELECT COUNT(*)
+
         FROM fmi_training_facts t
+
         WHERE t.status <> 'cancelled'
+
           AND t.enrolled_at::date <= d.d
+
       )::int AS te,
 
       -- ================================================
@@ -777,25 +541,43 @@ async function pillarsAsOf(scope, dates) {
       -- ================================================
 
       (
+
         SELECT COUNT(*)
+
         FROM fmi_attempt_facts x
+
         WHERE x.status = 'evaluated'
+
           AND x.is_passed IS NOT NULL
+
           AND COALESCE(
+
             x.submitted_at,
+
             x.started_at
+
           )::date <= d.d
+
       )::int AS ae,
 
       (
+
         SELECT COUNT(*)
+
         FROM fmi_attempt_facts x
+
         WHERE x.status = 'evaluated'
+
           AND x.is_passed IS TRUE
+
           AND COALESCE(
+
             x.submitted_at,
+
             x.started_at
+
           )::date <= d.d
+
       )::int AS ap,
 
       -- ================================================
@@ -803,17 +585,27 @@ async function pillarsAsOf(scope, dates) {
       -- ================================================
 
       (
+
         SELECT COUNT(*)
+
         FROM fmi_immersive_facts i
+
         WHERE i.first_attempt_at::date <= d.d
+
       )::int AS immersive_attempted,
 
       (
+
         SELECT COUNT(*)
+
         FROM fmi_immersive_facts i
+
         WHERE i.first_attempt_at::date <= d.d
+
           AND i.first_certified_at IS NOT NULL
+
           AND i.first_certified_at::date <= d.d
+
       )::int AS immersive_certified,
 
       -- ================================================
@@ -821,438 +613,718 @@ async function pillarsAsOf(scope, dates) {
       -- ================================================
 
       (
+
         SELECT COUNT(*)
+
         FROM fmi_certificate_facts c
+
         WHERE (
+
           c.issue_date IS NULL
+
           OR c.issue_date <= d.d
+
         )
+
           AND c.computed_status <> 'revoked'
+
       )::int AS ch,
 
       (
+
         SELECT COUNT(*)
+
         FROM fmi_certificate_facts c
+
         WHERE (
+
           c.issue_date IS NULL
+
           OR c.issue_date <= d.d
+
         )
+
           AND c.computed_status NOT IN (
+
             'revoked',
+
             'failed'
+
           )
+
           AND (
+
             c.expiry_date IS NULL
+
             OR c.expiry_date >= d.d
+
           )
+
       )::int AS cv
 
     FROM d
 
     ORDER BY d.d
     `,
+
     params
+
   );
 
+  // ========================================================
+  // FINAL RESPONSE
+  // ========================================================
+
   return rows.map((r) => ({
+
     asOf: r.as_of,
 
     learn: pct(
+
       r.tc,
+
       r.te
+
     ),
 
     competency: pct(
+
       r.ap,
+
       r.ae
+
     ),
 
     immersive: pct(
+
       r.immersive_certified,
+
       r.immersive_attempted
+
     ),
 
     assurance: pct(
+
       r.cv,
+
       r.ch
-    ),
+
+    )
+
   }));
+
 }
+
+// ============================================================
+// LIVE PILLAR AGGREGATION
+// ============================================================
 
 async function liveSums(scope) {
+
   const rows = await q(
-    `${fmiCombinedCte}
-     SELECT ${PILLAR_SUMS("p")},
-       COUNT(*) FILTER (WHERE p.readiness_status = 'unassessed')::int AS unassessed,
-       COUNT(*) FILTER (WHERE p.readiness_status = 'not_ready')::int AS not_ready,
-       COUNT(*) FILTER (WHERE p.certificate_hard_stops > 0)::int AS hard_stop_crew,
-       COALESCE(SUM(p.matrix_total_assigned), 0)::int AS matrix_assigned,
-       COALESCE(SUM(p.matrix_total_completed), 0)::int AS matrix_completed
-     FROM fmi_per_crew p`,
+
+    `
+    ${getPillarCombinedCte(scope)}
+
+    SELECT
+
+      ${PILLAR_SUMS("p")},
+
+      COUNT(*) FILTER (
+        WHERE p.readiness_status = 'unassessed'
+      )::int AS unassessed,
+
+      COUNT(*) FILTER (
+        WHERE p.readiness_status = 'not_ready'
+      )::int AS not_ready,
+
+      COUNT(*) FILTER (
+        WHERE p.certificate_hard_stops > 0
+      )::int AS hard_stop_crew,
+
+      COALESCE(
+        SUM(p.matrix_total_assigned),
+        0
+      )::int AS matrix_assigned,
+
+      COALESCE(
+        SUM(p.matrix_total_completed),
+        0
+      )::int AS matrix_completed
+
+    FROM fmi_per_crew p
+    `,
+
     withoutDates(scope)
+
   );
+
   return rows[0];
+
 }
 
-// Fleet Competency Index + Pillar Scores + Competency Map measures
+// ============================================================
+// FLEET COMPETENCY INDEX AND PILLAR PERFORMANCE
+// ============================================================
+
 async function pillars(scope) {
+
   const today = isoDate(new Date());
 
   const now = new Date();
 
   const lastMonthEnd = isoDate(
+
     new Date(
+
       Date.UTC(
+
         now.getUTCFullYear(),
+
         now.getUTCMonth(),
+
         0
+
       )
+
     )
+
   );
 
-  // ====================================================
+  // ========================================================
   // GET CURRENT AND HISTORICAL PILLAR DATA
-  // ====================================================
+  // ========================================================
 
   const [s, hist] = await Promise.all([
+
     liveSums(scope),
 
     pillarsAsOf(
+
       scope,
+
       [lastMonthEnd, today]
-    ),
+
+    )
+
   ]);
 
-  const prev =
-    hist.find(
-      (h) => h.asOf === lastMonthEnd
-    ) || {};
+  const prev = hist.find(
+
+    (h) => h.asOf === lastMonthEnd
+
+  ) || {};
 
   const current = pillarsFromSums(s);
 
-  // ====================================================
+  // ========================================================
   // PILLAR SCORES
-  // ====================================================
+  // ========================================================
 
   const items = PILLARS.map(({ key, label }) => {
+
     const value = current[key];
 
     const previous =
+
       key === "intelligence"
+
         ? null
+
         : prev[key] ?? null;
 
     return {
+
       key,
 
       label,
 
       value:
+
         value == null
+
           ? null
+
           : Math.round(value),
 
       required: PILLAR_REQUIRED[key],
 
       previous:
+
         previous == null
+
           ? null
+
           : Math.round(previous),
 
       change:
+
         value != null &&
         previous != null
+
           ? Math.round(value) -
             Math.round(previous)
+
           : null,
 
       available: value != null,
 
       note:
+
         key === "immersive" &&
         value == null
+
           ? "No immersive training outcomes recorded for the selected crew."
-          : null,
+
+          : null
+
     };
+
   });
 
-  // ====================================================
-  // FLEET COMPETENCY INDEX
-  // ====================================================
+  // ========================================================
+  // CURRENT FLEET COMPETENCY INDEX
+  // ========================================================
 
   const availableKeys = items
+
     .filter((i) => i.available)
+
     .map((i) => i.key);
 
   const indexNow = round(
+
     avg(
+
       availableKeys.map(
+
         (key) => current[key]
+
       )
+
     ),
+
     0
+
   );
 
+  // ========================================================
+  // PREVIOUS COMPETENCY INDEX
+  // ========================================================
+
   const comparable = availableKeys.filter(
+
     (key) => prev[key] != null
+
   );
 
   const indexPrev =
+
     comparable.length === availableKeys.length &&
     comparable.length > 0
+
       ? round(
+
           avg(
+
             comparable.map(
+
               (key) => prev[key]
+
             )
+
           ),
+
           0
+
         )
+
       : null;
+
+  // ========================================================
+  // TOTAL CREW AND REQUIRED INDEX
+  // ========================================================
 
   const crew = s.crew;
 
   const requiredAvg = round(
+
     avg(
+
       PILLARS.map(
+
         (p) => PILLAR_REQUIRED[p.key]
+
       )
+
     ),
+
     0
+
   );
 
-  // ====================================================
+  // ========================================================
   // ASSESSMENTS IN LAST THREE MONTHS
-  // ====================================================
+  // ========================================================
 
   const [quarter] = await q(
+
     `
-    ${fmiCombinedCte}
+    ${getPillarCombinedCte(scope)}
 
     SELECT COUNT(*)::int AS n
 
     FROM fmi_attempt_facts a
 
     WHERE a.started_at >=
+
       NOW() - INTERVAL '3 months'
     `,
+
     withoutDates(scope)
+
   );
 
-  // ====================================================
+  // ========================================================
   // COMPETENCY MAP HELPERS
-  // ====================================================
+  // ========================================================
 
   const measure = (
+
     key,
+
     label,
+
     value,
+
     unit = ""
+
   ) => ({
+
     key,
+
     label,
+
     value,
-    unit,
+
+    unit
+
   });
 
   const keep = (list) =>
+
     list.filter(
+
       (m) => m.value != null
+
     );
 
-  // ====================================================
-  // COMPETENCY MAP
-  // ====================================================
+  // ========================================================
+  // INDIVIDUAL PILLAR METRICS
+  // ========================================================
 
   const measures = {
-    // --------------------------------------------------
+
+    // ====================================================
     // LEARN
-    // --------------------------------------------------
+    // ====================================================
 
     learn: keep([
+
       measure(
+
         "completion",
+
         "Course completion",
+
         current.learn,
+
         "%"
+
       ),
 
       measure(
+
         "completed",
+
         "Modules completed",
+
         s.training_completed
+
       ),
 
       measure(
+
         "pending",
+
         "Training pending",
+
         Math.max(
+
           s.training_eligible -
-            s.training_completed,
+          s.training_completed,
+
           0
+
         )
-      ),
+
+      )
+
     ]),
 
-    // --------------------------------------------------
+    // ====================================================
     // COMPETENCY
-    // --------------------------------------------------
+    // ====================================================
 
     competency: keep([
+
       measure(
+
         "passRate",
+
         "Assessment pass rate",
+
         current.competency,
+
         "%"
+
       ),
 
       measure(
+
         "quarter",
+
         "Assessments this quarter",
+
         quarter.n
+
       ),
 
       measure(
+
         "avgScore",
+
         "Average score",
+
         s.score_count > 0
+
           ? round(
+
               s.score_sum /
-                s.score_count
+              s.score_count
+
             )
+
           : null,
+
         "%"
+
       ),
 
       measure(
+
         "failed",
+
         "Failed assessments",
+
         s.assess_failed
-      ),
+
+      )
+
     ]),
 
-    // --------------------------------------------------
+    // ====================================================
     // IMMERSIVE
-    // --------------------------------------------------
+    // ====================================================
 
     immersive: keep([
+
       measure(
+
         "certificationRate",
+
         "Certification rate",
+
         current.immersive,
+
         "%"
+
       ),
 
       measure(
+
         "attempted",
-        "User-app pairs attempted",
+
+        scope.matrixPillars === true
+
+          ? "People attempted"
+
+          : "User-app pairs attempted",
+
         s.immersive_attempted
+
       ),
 
       measure(
+
         "certified",
-        "Certified user-app pairs",
+
+        scope.matrixPillars === true
+
+          ? "People certified"
+
+          : "Certified user-app pairs",
+
         s.immersive_certified
+
       ),
 
       measure(
+
         "notCertified",
+
         "Not certified",
+
         s.immersive_not_certified
-      ),
+
+      )
+
     ]),
 
-    // --------------------------------------------------
+    // ====================================================
     // ASSURANCE
-    // --------------------------------------------------
+    // ====================================================
 
     assurance: keep([
+
       measure(
+
         "validity",
+
         "Certificate validity",
+
         current.assurance,
+
         "%"
+
       ),
 
       measure(
+
         "held",
+
         "Certificates held",
+
         s.certs_held
+
       ),
 
       measure(
+
         "hardStop",
+
         "Seafarers with a hard stop",
+
         s.hard_stop_crew
-      ),
+
+      )
+
     ]),
 
-    // --------------------------------------------------
+    // ====================================================
     // INTELLIGENCE
-    // --------------------------------------------------
+    // ====================================================
 
     intelligence: keep([
+
       measure(
+
         "readiness",
+
         "Readiness",
+
         current.intelligence,
+
         "%"
+
       ),
 
       measure(
+
         "notReady",
+
         "Not ready",
+
         s.not_ready + s.unassessed
+
       ),
 
       measure(
+
         "hardStop",
+
         "Certificate hard stops",
+
         s.hard_stop_crew
-      ),
-    ]),
+
+      )
+
+    ])
+
   };
 
-  // ====================================================
+  // ========================================================
   // FINAL RESPONSE
-  // ====================================================
+  // ========================================================
 
   return {
+
     index: {
+
       value: indexNow,
 
       previous: indexPrev,
 
       change:
+
         indexNow != null &&
         indexPrev != null
+
           ? indexNow - indexPrev
+
           : null,
 
       target: requiredAvg,
 
       assessed:
+
         crew - s.unassessed,
 
       totalCrew: crew,
 
       openGaps: Math.max(
+
         s.matrix_assigned -
-          s.matrix_completed,
+        s.matrix_completed,
+
         0
+
       ),
 
       atRisk: s.not_ready,
 
-      pillarsCounted: availableKeys,
+      pillarsCounted: availableKeys
+
     },
 
     pillars: items,
 
     measures,
 
-    lastMonthEnd,
+    lastMonthEnd
+
   };
+
 }
 
 // Competency Index Trends (month ends, pillars that can be rebuilt from dates)
@@ -1720,13 +1792,32 @@ async function companyComparison(scope) {
   return { companies: list, pillars: PILLARS };
 }
 
-// rows of per-rank sums, shared by departments and rank matrix
+// ============================================================
+// RANK-WISE PILLAR AGGREGATION
+// ============================================================
+
 async function rankSums(scope) {
+
   return q(
-    `${fmiCombinedCte}
-     SELECT p.rank, ${PILLAR_SUMS("p")} FROM fmi_per_crew p GROUP BY p.rank`,
+
+    `
+    ${getPillarCombinedCte(scope)}
+
+    SELECT
+
+      p.rank,
+
+      ${PILLAR_SUMS("p")}
+
+    FROM fmi_per_crew p
+
+    GROUP BY p.rank
+    `,
+
     withoutDates(scope)
+
   );
+
 }
 
 // Department Comparison
@@ -2692,107 +2783,521 @@ export const getAnalyticsLiveAll = async (req, res) => {
 // COMPETENCY MATRIX - PILLARS DATA
 // ============================================================
 
-export async function getMatrixPillarsData(scope) {
+// ============================================================
+// COMPETENCY MATRIX - RANKS AND DEPARTMENTS
+// ============================================================
 
-  const [existingData, coverageRows] = await Promise.all([
+export async function getMatrixRanksData(scope) {
 
-    // Reuse existing Analytics Live pillars calculation
-    pillars(scope),
+  // Use competency-specific analytics scope.
 
-    // Count distinct crew with at least one measurable pillar
-    q(
-      `
-      ${fmiCombinedCte}
+  scope = {
 
-      SELECT
-        COUNT(*)::int AS total_crew,
+    ...scope,
 
-        COUNT(*) FILTER (
-          WHERE
-            p.training_eligible > 0
-            OR p.assessment_evaluated > 0
-            OR p.immersive_attempted > 0
-            OR p.certificates_held > 0
-            OR p.readiness_score IS NOT NULL
-        )::int AS people_with_results
+    matrixPillars: true
 
-      FROM fmi_per_crew p
-      `,
-      withoutDates(scope)
-    )
+  };
 
-  ]);
+  const rows = await rankSums(scope);
 
-  const coverage = coverageRows[0] || {};
+  const rankMap = new Map();
+
+  const departmentMap = new Map();
 
   // ========================================================
-  // ADD GAP AND STATUS INFORMATION TO EXISTING PILLARS
+  // NORMALIZE AND MERGE RANKS
   // ========================================================
 
-  const pillarRows = existingData.pillars.map((pillar) => {
+  for (const row of rows) {
 
-    const achieved =
-      pillar.value == null
-        ? null
-        : Number(pillar.value);
+    const rankKey = normalizeMatrixRank(row.rank);
 
-    const required = Number(pillar.required);
+    if (!rankMap.has(rankKey)) {
 
-    const gap =
-      achieved == null
-        ? null
-        : round(Math.max(required - achieved, 0), 1);
+      rankMap.set(rankKey, {
 
-    let status = "no_results";
+        sums: {},
 
-    if (achieved != null) {
-      status = achieved >= required
-        ? "met"
-        : "below_target";
+        variants: new Set()
+
+      });
+
     }
 
-    return {
-      ...pillar,
+    const entry = rankMap.get(rankKey);
 
-      achieved,
-      required,
-      gap,
-      status,
+    entry.sums = addSums(entry.sums, row);
 
-      metrics: existingData.measures[pillar.key] || []
-    };
+    if (row.rank != null) {
+
+      entry.variants.add(row.rank);
+
+    }
+
+  }
+
+  // ========================================================
+  // BUILD INDIVIDUAL RANK ROWS
+  // ========================================================
+
+  const rankRows = [];
+
+  for (const [rankKey, entry] of rankMap.entries()) {
+
+    const rankName = formatMatrixRank(rankKey);
+
+    const rankVariants = [...entry.variants];
+
+    // Reuse existing department classification.
+
+    let department =
+      departmentOf(rankName) || "Other";
+
+    // Try original rank text if normalized rank is unclassified.
+
+    if (department === "Other") {
+
+      for (const variant of rankVariants) {
+
+        const classified = departmentOf(variant);
+
+        if (classified && classified !== "Other") {
+
+          department = classified;
+
+          break;
+
+        }
+
+      }
+
+    }
+
+    // ======================================================
+    // AGGREGATE DEPARTMENT SUMS
+    // ======================================================
+
+    departmentMap.set(
+
+      department,
+
+      addSums(
+
+        departmentMap.get(department) || {},
+
+        entry.sums
+
+      )
+
+    );
+
+    // ======================================================
+    // CREATE RANK ROW
+    // ======================================================
+
+    rankRows.push(
+
+      buildMatrixRankRow({
+
+        key: `rank:${rankKey}`,
+
+        name: rankName,
+
+        sums: entry.sums,
+
+        rowType: "rank",
+
+        department,
+
+        rankVariants
+
+      })
+
+    );
+
+  }
+
+  // ========================================================
+  // BUILD DEPARTMENT SUMMARY ROWS
+  // ========================================================
+
+  const departmentRows = Array.from(
+    departmentMap.entries()
+  ).map(([department, sums]) =>
+
+    buildMatrixRankRow({
+
+      key: `department:${department.toLowerCase()}`,
+
+      name: department,
+
+      sums,
+
+      rowType: "department",
+
+      department
+
+    })
+
+  );
+
+  // ========================================================
+  // SORT DEPARTMENTS
+  // ========================================================
+
+  const departmentOrder = {
+
+    deck: 1,
+
+    engine: 2,
+
+    catering: 3,
+
+    other: 4
+
+  };
+
+  departmentRows.sort((a, b) => {
+
+    const orderA =
+      departmentOrder[a.name.toLowerCase()] ?? 99;
+
+    const orderB =
+      departmentOrder[b.name.toLowerCase()] ?? 99;
+
+    return orderA - orderB;
 
   });
+
+  // ========================================================
+  // SORT RANKS
+  // ========================================================
+
+  const rankOrder = {
+
+    "master": 1,
+
+    "chief officer": 2,
+
+    "2nd officer": 3,
+
+    "3rd officer": 4,
+
+    "cadet": 5,
+
+    "deck cadet": 6,
+
+    "bosun": 7,
+
+    "ab": 8,
+
+    "os": 9,
+
+    "chief engineer": 10,
+
+    "2nd engineer": 11,
+
+    "3rd engineer": 12,
+
+    "4th engineer": 13,
+
+    "electrician": 14,
+
+    "eto": 15,
+
+    "fitter": 16,
+
+    "oiler": 17,
+
+    "wiper": 18,
+
+    "engine cadet": 19,
+
+    "cook": 20,
+
+    "steward": 21
+
+  };
+
+  rankRows.sort((a, b) => {
+
+    const keyA = normalizeMatrixRank(a.name);
+
+    const keyB = normalizeMatrixRank(b.name);
+
+    const orderA = rankOrder[keyA] ?? 999;
+
+    const orderB = rankOrder[keyB] ?? 999;
+
+    return (
+
+      orderA - orderB ||
+
+      a.name.localeCompare(b.name)
+
+    );
+
+  });
+
+  // ========================================================
+  // TOTAL CREW
+  // ========================================================
+
+  const totalCrew = rankRows.reduce(
+
+    (total, row) => total + row.crew,
+
+    0
+
+  );
+
+  // ========================================================
+  // FINAL RESPONSE
+  // ========================================================
+
+  return {
+
+    total_crew: totalCrew,
+
+    total_ranks: rankRows.length,
+
+    pillars: PILLARS,
+
+    departments: departmentRows,
+
+    ranks: rankRows,
+
+    display_modes: [
+
+      "level",
+
+      "percent"
+
+    ],
+
+    scale: "1 to 4, calculated as 1 + 3 x pillar percent / 100",
+
+    legend: [
+
+      {
+        level: 4,
+        label: "Expert",
+        rule: "3.5 and above"
+      },
+
+      {
+        level: 3,
+        label: "Proficient",
+        rule: "3.0 to below 3.5"
+      },
+
+      {
+        level: 2,
+        label: "Developing",
+        rule: "2.5 to below 3.0"
+      },
+
+      {
+        level: 1,
+        label: "Gap",
+        rule: "Below 2.5"
+      }
+
+    ]
+
+  };
+
+}
+
+// ============================================================
+// COMPETENCY MATRIX - PILLARS DATA
+// ============================================================
+
+export async function getMatrixPillarsData(scope) {
+
+  // ========================================================
+  // ENABLE COMPETENCY-SPECIFIC ANALYTICS SCOPE
+  // ========================================================
+
+  scope = {
+
+    ...scope,
+
+    matrixPillars: true
+
+  };
+
+  // ========================================================
+  // FETCH PILLARS AND COVERAGE DATA
+  // ========================================================
+
+  const [existingData, coverageRows] =
+    await Promise.all([
+
+      // Fetch existing pillar calculations.
+
+      pillars(scope),
+
+      // Count distinct crew with measurable results.
+
+      q(
+
+        `
+        ${getPillarCombinedCte(scope)}
+
+        SELECT
+
+          COUNT(*)::int AS total_crew,
+
+          COUNT(*) FILTER (
+
+            WHERE
+
+              p.training_eligible > 0
+
+              OR p.assessment_evaluated > 0
+
+              OR p.immersive_attempted > 0
+
+              OR p.certificates_held > 0
+
+              OR p.readiness_score IS NOT NULL
+
+          )::int AS people_with_results
+
+        FROM fmi_per_crew p
+        `,
+
+        withoutDates(scope)
+
+      )
+
+    ]);
+
+  const coverage =
+    coverageRows[0] || {};
+
+  // ========================================================
+  // ADD GAP AND STATUS INFORMATION
+  // ========================================================
+
+  const pillarRows =
+    existingData.pillars.map((pillar) => {
+
+      const achieved =
+
+        pillar.value == null
+
+          ? null
+
+          : Number(pillar.value);
+
+      const required =
+        Number(pillar.required);
+
+      const gap =
+
+        achieved == null
+
+          ? null
+
+          : round(
+
+              Math.max(
+                required - achieved,
+                0
+              ),
+
+              1
+
+            );
+
+      let status = "no_results";
+
+      if (achieved != null) {
+
+        status =
+
+          achieved >= required
+
+            ? "met"
+
+            : "below_target";
+
+      }
+
+      return {
+
+        ...pillar,
+
+        achieved,
+
+        required,
+
+        gap,
+
+        status,
+
+        metrics:
+
+          existingData.measures[pillar.key] || []
+
+      };
+
+    });
 
   // ========================================================
   // PILLAR KPI CALCULATIONS
   // ========================================================
 
-  const measuredPillars = pillarRows.filter(
-    (pillar) => pillar.achieved != null
-  );
+  const measuredPillars =
+    pillarRows.filter(
 
-  const pillarsMet = measuredPillars.filter(
-    (pillar) => pillar.status === "met"
-  ).length;
+      (pillar) => pillar.achieved != null
 
-  const pillarsBelowTarget = measuredPillars.filter(
-    (pillar) => pillar.status === "below_target"
-  ).length;
+    );
+
+  const pillarsMet =
+    measuredPillars.filter(
+
+      (pillar) => pillar.status === "met"
+
+    ).length;
+
+  const pillarsBelowTarget =
+    measuredPillars.filter(
+
+      (pillar) => pillar.status === "below_target"
+
+    ).length;
 
   const pillarsWithoutResults =
-    pillarRows.length - measuredPillars.length;
+
+    pillarRows.length -
+    measuredPillars.length;
 
   // ========================================================
   // FIND LARGEST SHORTFALL
   // ========================================================
 
   const largestShortfall = measuredPillars
-    .filter((pillar) => pillar.gap > 0)
+
+    .filter(
+
+      (pillar) => pillar.gap > 0
+
+    )
+
     .reduce((largest, current) => {
 
-      if (!largest || current.gap > largest.gap) {
+      if (
+        !largest ||
+        current.gap > largest.gap
+      ) {
+
         return current;
+
       }
 
       return largest;
@@ -2808,41 +3313,64 @@ export async function getMatrixPillarsData(scope) {
     summary: {
 
       competency_index:
+
         existingData.index.value,
 
       required_index:
+
         existingData.index.target,
 
       total_pillars:
+
         pillarRows.length,
 
       pillars_measured:
+
         measuredPillars.length,
 
       pillars_met:
+
         pillarsMet,
 
       pillars_below_target:
+
         pillarsBelowTarget,
 
       pillars_without_results:
+
         pillarsWithoutResults,
 
-      largest_shortfall: largestShortfall
-        ? {
-            key: largestShortfall.key,
-            label: largestShortfall.label,
-            achieved: largestShortfall.achieved,
-            required: largestShortfall.required,
-            gap: largestShortfall.gap
-          }
-        : null,
+      largest_shortfall:
+
+        largestShortfall
+
+          ? {
+
+              key: largestShortfall.key,
+
+              label: largestShortfall.label,
+
+              achieved: largestShortfall.achieved,
+
+              required: largestShortfall.required,
+
+              gap: largestShortfall.gap
+
+            }
+
+          : null,
 
       people_with_results:
-        Number(coverage.people_with_results || 0),
+
+        Number(
+          coverage.people_with_results || 0
+        ),
 
       total_crew:
-        Number(coverage.total_crew || 0)
+
+        Number(
+          coverage.total_crew || 0
+        )
 
     },
 

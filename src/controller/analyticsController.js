@@ -317,7 +317,12 @@ function fmiCertificateStatusSql(alias = "cert") {
 // courses, attempts and certificates.
 // ============================================================
 
-export const fmiCombinedCte = `
+function buildFmiCombinedCte({
+  includeMasters = false,
+  immersiveByPerson = false
+} = {}) {
+
+  return `
 WITH
 fmi_filter AS (
   SELECT
@@ -441,7 +446,18 @@ fmi_crew AS (
 
   CROSS JOIN fmi_filter f
 
-  WHERE u.role_id = 4
+  WHERE ${
+  includeMasters
+    ? `(
+        u.role_id = 4
+        OR (
+          u.role_id = 3
+          AND UPPER(TRIM(COALESCE(u.rank, '')))
+              IN ('MASTER', 'MSTR')
+        )
+      )`
+    : 'u.role_id = 4'
+}
 
     AND (
       (f.ship_id IS NULL AND f.ship_type IS NULL)
@@ -677,10 +693,17 @@ fmi_certificate_user AS (
 -- IMMERSIVE OUTCOMES PER USER AND APPLICATION
 -- ======================================================
 
+-- ======================================================
+-- IMMERSIVE OUTCOMES
+-- ======================================================
+
 fmi_immersive_facts AS (
+
   SELECT
+
     o.user_id,
-    o.app_name,
+
+    ${immersiveByPerson ? '' : 'o.app_name,'}
 
     MIN(o.completed_at) AS first_attempt_at,
 
@@ -691,13 +714,17 @@ fmi_immersive_facts AS (
   FROM public.unity_course_outcomes o
 
   INNER JOIN fmi_crew u
+
     ON u.user_id = o.user_id
 
   WHERE o.completed_at <= NOW()
 
   GROUP BY
-    o.user_id,
-    o.app_name
+
+    o.user_id
+
+    ${immersiveByPerson ? '' : ', o.app_name'}
+
 ),
 
 -- ======================================================
@@ -826,7 +853,27 @@ fmi_per_crew AS (
     ON m.user_id = u.user_id
 )
 `;
+}
 
+// ============================================================
+// EXISTING ANALYTICS CTE
+// ============================================================
+
+export const fmiCombinedCte =
+  buildFmiCombinedCte();
+
+// ============================================================
+// COMPETENCY PILLARS AND RANKS CTE
+// ============================================================
+
+export const fmiMatrixCombinedCte =
+  buildFmiCombinedCte({
+
+    includeMasters: true,
+
+    immersiveByPerson: true
+
+  });
 // ============================================================
 // COMMON KPI AGGREGATION
 // ============================================================

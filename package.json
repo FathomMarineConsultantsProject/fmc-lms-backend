@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "nodemon src/app.js",
     "start": "node src/server.js",
-    "test:competency": "node --env-file=.env.test --test --test-concurrency=1 tests/competency/pillarsAndRanks.test.js tests/competency/gapsAndPlans.test.js tests/competency/signoffs.test.js tests/competency/permissions.test.js",
+    "test:competency": "node --env-file=.env.test --test --test-concurrency=1",
 
         "test:pillars": "node --env-file=.env.test --test tests/competency/pillarsAndRanks.test.js",
 
