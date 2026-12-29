@@ -138,7 +138,389 @@ const addSums = (a, b) => {
   }
   return out;
 };
+// ============================================================
+// COMPETENCY MATRIX - BUILD RANK SCORE ROW
+// ============================================================
 
+function buildMatrixRankRow({
+  key,
+  name,
+  sums,
+  rowType,
+  department,
+  rankVariants = []
+}) {
+
+  // Reuse existing pillar calculations
+  const p = pillarsFromSums(sums);
+
+  // ========================================================
+  // PERCENTAGE SCORES
+  // ========================================================
+
+  const percentages = {
+
+    learn: p.learn,
+
+    competency: p.competency,
+
+    immersive: p.immersive,
+
+    assurance: p.assurance,
+
+    intelligence: p.intelligence
+
+  };
+
+  // ========================================================
+  // LEVEL 1 TO 4 SCORES
+  // ========================================================
+
+  const scores = {
+
+    learn: toScale(percentages.learn),
+
+    competency: toScale(percentages.competency),
+
+    immersive: toScale(percentages.immersive),
+
+    assurance: toScale(percentages.assurance),
+
+    intelligence: toScale(percentages.intelligence)
+
+  };
+
+  const overallPercentage = round(
+    avg(Object.values(percentages)),
+    1
+  );
+
+  const overall = round(
+    avg(Object.values(scores)),
+    1
+  );
+
+  const levels = Object.fromEntries(
+    Object.entries(scores).map(([pillar, score]) => [
+      pillar,
+      levelOf(score)
+    ])
+  );
+
+  // ========================================================
+  // FINAL ROW
+  // ========================================================
+
+  return {
+
+    key,
+
+    name,
+
+    rank: name,
+
+    row_type: rowType,
+
+    department,
+
+    rank_variants: rankVariants,
+
+    crew: Number(sums.crew || 0),
+
+    percentages,
+
+    scores,
+
+    levels,
+
+    overall_percentage: overallPercentage,
+
+    overall,
+
+    overallLevel: levelOf(overall),
+
+    status: statusOf(overall)
+
+  };
+
+}
+
+// ============================================================
+// COMPETENCY MATRIX - RANKS AND DEPARTMENTS
+// ============================================================
+
+export async function getMatrixRanksData(scope) {
+
+  // Reuse existing rank aggregation query
+  const rows = await rankSums(scope);
+
+  const rankMap = new Map();
+  const departmentMap = new Map();
+
+  // ========================================================
+  // NORMALIZE AND MERGE RANKS
+  // ========================================================
+
+  for (const row of rows) {
+
+    const rankKey = normalizeMatrixRank(row.rank);
+
+    if (!rankMap.has(rankKey)) {
+
+      rankMap.set(rankKey, {
+
+        sums: {},
+
+        variants: new Set()
+
+      });
+
+    }
+
+    const entry = rankMap.get(rankKey);
+
+    entry.sums = addSums(entry.sums, row);
+
+    if (row.rank != null) {
+      entry.variants.add(row.rank);
+    }
+
+  }
+
+  // ========================================================
+  // BUILD INDIVIDUAL RANK ROWS
+  // ========================================================
+
+  const rankRows = [];
+
+  for (const [rankKey, entry] of rankMap.entries()) {
+
+    const rankName = formatMatrixRank(rankKey);
+
+    const rankVariants = [...entry.variants];
+
+    // Reuse existing department classification
+    let department = departmentOf(rankName) || "Other";
+
+    // Try original rank text if normalized rank is unclassified
+    if (department === "Other") {
+
+      for (const variant of rankVariants) {
+
+        const classified = departmentOf(variant);
+
+        if (classified && classified !== "Other") {
+          department = classified;
+          break;
+        }
+
+      }
+
+    }
+
+    // ======================================================
+    // AGGREGATE DEPARTMENT SUMS
+    // ======================================================
+
+    departmentMap.set(
+
+      department,
+
+      addSums(
+        departmentMap.get(department) || {},
+        entry.sums
+      )
+
+    );
+
+    // ======================================================
+    // CREATE RANK ROW
+    // ======================================================
+
+    rankRows.push(
+
+      buildMatrixRankRow({
+
+        key: `rank:${rankKey}`,
+
+        name: rankName,
+
+        sums: entry.sums,
+
+        rowType: "rank",
+
+        department,
+
+        rankVariants
+
+      })
+
+    );
+
+  }
+
+  // ========================================================
+  // BUILD DEPARTMENT SUMMARY ROWS
+  // ========================================================
+
+  const departmentRows = Array.from(
+    departmentMap.entries()
+  ).map(([department, sums]) =>
+
+    buildMatrixRankRow({
+
+      key: `department:${department.toLowerCase()}`,
+
+      name: department,
+
+      sums,
+
+      rowType: "department",
+
+      department
+
+    })
+
+  );
+
+  // ========================================================
+  // SORT DEPARTMENTS
+  // ========================================================
+
+  const departmentOrder = {
+
+    deck: 1,
+
+    engine: 2,
+
+    catering: 3,
+
+    other: 4
+
+  };
+
+  departmentRows.sort((a, b) => {
+
+    const orderA =
+      departmentOrder[a.name.toLowerCase()] ?? 99;
+
+    const orderB =
+      departmentOrder[b.name.toLowerCase()] ?? 99;
+
+    return orderA - orderB;
+
+  });
+
+  // ========================================================
+  // SORT RANKS
+  // ========================================================
+
+  const rankOrder = {
+
+    "master": 1,
+    "chief officer": 2,
+    "2nd officer": 3,
+    "3rd officer": 4,
+    "cadet": 5,
+    "deck cadet": 6,
+    "bosun": 7,
+    "ab": 8,
+    "os": 9,
+
+    "chief engineer": 10,
+    "2nd engineer": 11,
+    "3rd engineer": 12,
+    "4th engineer": 13,
+    "electrician": 14,
+    "eto": 15,
+    "fitter": 16,
+    "oiler": 17,
+    "wiper": 18,
+    "engine cadet": 19,
+
+    "cook": 20,
+    "steward": 21
+
+  };
+
+  rankRows.sort((a, b) => {
+
+    const keyA = normalizeMatrixRank(a.name);
+    const keyB = normalizeMatrixRank(b.name);
+
+    const orderA = rankOrder[keyA] ?? 999;
+    const orderB = rankOrder[keyB] ?? 999;
+
+    return (
+      orderA - orderB ||
+      a.name.localeCompare(b.name)
+    );
+
+  });
+
+  // ========================================================
+  // TOTAL CREW
+  // ========================================================
+
+  const totalCrew = rankRows.reduce(
+    (total, row) => total + row.crew,
+    0
+  );
+
+  // ========================================================
+  // FINAL RESPONSE
+  // ========================================================
+
+  return {
+
+    total_crew: totalCrew,
+
+    total_ranks: rankRows.length,
+
+    pillars: PILLARS,
+
+    departments: departmentRows,
+
+    ranks: rankRows,
+
+    display_modes: [
+      "level",
+      "percent"
+    ],
+
+    scale: "1 to 4, calculated as 1 + 3 x pillar percent / 100",
+
+    legend: [
+
+      {
+        level: 4,
+        label: "Expert",
+        rule: "3.5 and above"
+      },
+
+      {
+        level: 3,
+        label: "Proficient",
+        rule: "3.0 to below 3.5"
+      },
+
+      {
+        level: 2,
+        label: "Developing",
+        rule: "2.5 to below 3.0"
+      },
+
+      {
+        level: 1,
+        label: "Gap",
+        rule: "Below 2.5"
+      }
+
+    ]
+
+  };
+
+}
 // One row of sums -> pillar scores and index.
 function pillarsFromSums(s) {
   const pillars = {
@@ -1079,6 +1461,90 @@ async function readiness(scope) {
   };
 }
 
+// ============================================================
+// COMPETENCY MATRIX - RANK NORMALIZATION
+// ============================================================
+
+const MATRIX_RANK_ALIASES = {
+
+  "master": "master",
+  "captain": "master",
+
+  "chief officer": "chief officer",
+  "chief mate": "chief officer",
+
+  "second officer": "2nd officer",
+  "2nd officer": "2nd officer",
+  "2/o": "2nd officer",
+
+  "third officer": "3rd officer",
+  "3rd officer": "3rd officer",
+  "3/o": "3rd officer",
+
+  "chief engineer": "chief engineer",
+
+  "second engineer": "2nd engineer",
+  "2nd engineer": "2nd engineer",
+  "2/e": "2nd engineer",
+
+  "third engineer": "3rd engineer",
+  "3rd engineer": "3rd engineer",
+  "3/e": "3rd engineer",
+
+  "fourth engineer": "4th engineer",
+  "4th engineer": "4th engineer",
+  "4/e": "4th engineer",
+
+  "bosun": "bosun",
+  "boatswain": "bosun",
+
+  "able seaman": "ab",
+  "ab": "ab",
+
+  "ordinary seaman": "os",
+  "os": "os"
+
+};
+
+function normalizeMatrixRank(rank) {
+
+  const normalized = String(rank || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+
+  if (!normalized) {
+    return "unknown rank";
+  }
+
+  return Object.prototype.hasOwnProperty.call(
+    MATRIX_RANK_ALIASES,
+    normalized
+  )
+    ? MATRIX_RANK_ALIASES[normalized]
+    : normalized;
+
+}
+
+function formatMatrixRank(rank) {
+
+  const upperCaseRanks = [
+    "ab",
+    "os",
+    "eto",
+    "reefer"
+  ];
+
+  if (upperCaseRanks.includes(rank)) {
+    return rank.toUpperCase();
+  }
+
+  return rank.replace(
+    /\b[a-z]/g,
+    (letter) => letter.toUpperCase()
+  );
+
+}
 // Companies, Ships & Crew
 async function companies(scope) {
   const rows = await q(
@@ -2221,3 +2687,173 @@ export const getAnalyticsLiveAll = async (req, res) => {
     return fmiSendError(res, error, "getAnalyticsLiveAll");
   }
 };
+
+// ============================================================
+// COMPETENCY MATRIX - PILLARS DATA
+// ============================================================
+
+export async function getMatrixPillarsData(scope) {
+
+  const [existingData, coverageRows] = await Promise.all([
+
+    // Reuse existing Analytics Live pillars calculation
+    pillars(scope),
+
+    // Count distinct crew with at least one measurable pillar
+    q(
+      `
+      ${fmiCombinedCte}
+
+      SELECT
+        COUNT(*)::int AS total_crew,
+
+        COUNT(*) FILTER (
+          WHERE
+            p.training_eligible > 0
+            OR p.assessment_evaluated > 0
+            OR p.immersive_attempted > 0
+            OR p.certificates_held > 0
+            OR p.readiness_score IS NOT NULL
+        )::int AS people_with_results
+
+      FROM fmi_per_crew p
+      `,
+      withoutDates(scope)
+    )
+
+  ]);
+
+  const coverage = coverageRows[0] || {};
+
+  // ========================================================
+  // ADD GAP AND STATUS INFORMATION TO EXISTING PILLARS
+  // ========================================================
+
+  const pillarRows = existingData.pillars.map((pillar) => {
+
+    const achieved =
+      pillar.value == null
+        ? null
+        : Number(pillar.value);
+
+    const required = Number(pillar.required);
+
+    const gap =
+      achieved == null
+        ? null
+        : round(Math.max(required - achieved, 0), 1);
+
+    let status = "no_results";
+
+    if (achieved != null) {
+      status = achieved >= required
+        ? "met"
+        : "below_target";
+    }
+
+    return {
+      ...pillar,
+
+      achieved,
+      required,
+      gap,
+      status,
+
+      metrics: existingData.measures[pillar.key] || []
+    };
+
+  });
+
+  // ========================================================
+  // PILLAR KPI CALCULATIONS
+  // ========================================================
+
+  const measuredPillars = pillarRows.filter(
+    (pillar) => pillar.achieved != null
+  );
+
+  const pillarsMet = measuredPillars.filter(
+    (pillar) => pillar.status === "met"
+  ).length;
+
+  const pillarsBelowTarget = measuredPillars.filter(
+    (pillar) => pillar.status === "below_target"
+  ).length;
+
+  const pillarsWithoutResults =
+    pillarRows.length - measuredPillars.length;
+
+  // ========================================================
+  // FIND LARGEST SHORTFALL
+  // ========================================================
+
+  const largestShortfall = measuredPillars
+    .filter((pillar) => pillar.gap > 0)
+    .reduce((largest, current) => {
+
+      if (!largest || current.gap > largest.gap) {
+        return current;
+      }
+
+      return largest;
+
+    }, null);
+
+  // ========================================================
+  // FINAL RESPONSE
+  // ========================================================
+
+  return {
+
+    summary: {
+
+      competency_index:
+        existingData.index.value,
+
+      required_index:
+        existingData.index.target,
+
+      total_pillars:
+        pillarRows.length,
+
+      pillars_measured:
+        measuredPillars.length,
+
+      pillars_met:
+        pillarsMet,
+
+      pillars_below_target:
+        pillarsBelowTarget,
+
+      pillars_without_results:
+        pillarsWithoutResults,
+
+      largest_shortfall: largestShortfall
+        ? {
+            key: largestShortfall.key,
+            label: largestShortfall.label,
+            achieved: largestShortfall.achieved,
+            required: largestShortfall.required,
+            gap: largestShortfall.gap
+          }
+        : null,
+
+      people_with_results:
+        Number(coverage.people_with_results || 0),
+
+      total_crew:
+        Number(coverage.total_crew || 0)
+
+    },
+
+    pillars: pillarRows,
+
+    index: existingData.index,
+
+    measures: existingData.measures,
+
+    last_month_end: existingData.lastMonthEnd
+
+  };
+
+}
