@@ -566,17 +566,20 @@ const DEVELOPMENT_PLANS_CTE = `
     plan_details AS (
 
         SELECT
-
             dp.*,
-
             u.full_name,
             u.seafarer_id,
             u.rank,
             u.company_name,
             u.ship_name,
 
+            COALESCE(
+                NULLIF(TRIM(dp.responsible_role), ''),
+                responsible.full_name
+            ) AS responsible_name,
+
             responsible.full_name
-                AS responsible_name,
+                AS responsible_user_name,
 
             creator.full_name
                 AS created_by_name,
@@ -1254,6 +1257,11 @@ export async function getSeafarerGapDetails(req, res) {
 // POST /api/matrix/development-plans
 // ============================================================
 
+// ============================================================
+// CREATE DEVELOPMENT PLAN
+// POST /api/matrix/development-plans
+// ============================================================
+
 export async function createDevelopmentPlan(req, res) {
 
     let client = null;
@@ -1270,10 +1278,51 @@ export async function createDevelopmentPlan(req, res) {
 
         const userId = userIdValue(body.user_id);
 
-        const responsibleUserId = userIdValue(
-            body.responsible_user_id,
-            "responsible_user_id"
-        );
+        // ====================================================
+        // RESPONSIBLE USER - OPTIONAL
+        // ====================================================
+
+        const responsibleUserId =
+            body.responsible_user_id == null ||
+            body.responsible_user_id === ""
+                ? null
+                : userIdValue(
+                    body.responsible_user_id,
+                    "responsible_user_id"
+                );
+
+        // ====================================================
+        // RESPONSIBLE ROLE - ACCEPT ANY TEXT
+        // ====================================================
+
+        if (
+            body.responsible_role != null &&
+            typeof body.responsible_role !== "string"
+        ) {
+
+            throw fmiError(
+                400,
+                "Responsible role must be text"
+            );
+
+        }
+
+        const responsibleRole =
+            body.responsible_role?.trim() || null;
+
+        // At least one responsible field must be provided
+
+        if (
+            responsibleUserId === null &&
+            responsibleRole === null
+        ) {
+
+            throw fmiError(
+                400,
+                "A responsible user or responsible designation is required"
+            );
+
+        }
 
         const createdBy = userIdValue(
             req.user?.user_id ?? req.user?.id,
@@ -1281,6 +1330,7 @@ export async function createDevelopmentPlan(req, res) {
         );
 
         const gapType = body.gap_type;
+
         const actionType = body.action_type;
 
         const dueDate = dateValue(
@@ -1292,7 +1342,10 @@ export async function createDevelopmentPlan(req, res) {
 
         if (!["training", "assessment"].includes(gapType)) {
 
-            throw fmiError(400, "Invalid gap type");
+            throw fmiError(
+                400,
+                "Invalid gap type"
+            );
 
         }
 
@@ -1303,7 +1356,10 @@ export async function createDevelopmentPlan(req, res) {
             ].includes(actionType)
         ) {
 
-            throw fmiError(400, "Invalid action type");
+            throw fmiError(
+                400,
+                "Invalid action type"
+            );
 
         }
 
@@ -1375,6 +1431,10 @@ export async function createDevelopmentPlan(req, res) {
 
         // ====================================================
         // 5. VALIDATE SEAFARER, GAP AND RESPONSIBLE USER
+        //
+        // Responsible user validation is conditional.
+        // If only responsible_role is supplied,
+        // an individual user lookup is not required.
         // ====================================================
 
         const validationResult = await client.query(
@@ -1392,34 +1452,38 @@ export async function createDevelopmentPlan(req, res) {
 
             FROM fmi_crew u
 
-            JOIN public.users responsible
+            WHERE u.user_id = $9::int
 
-                ON responsible.user_id = $13::int
+              AND (
+                    $13::int IS NULL
 
-               AND responsible.company_id = u.company_id
+                    OR EXISTS (
 
-               AND (
+                        SELECT 1
 
-                    responsible.role_id = 2
+                        FROM public.users responsible
 
-                    OR (
+                        WHERE responsible.user_id = $13::int
 
-                        responsible.role_id IN (3, 4)
+                          AND responsible.company_id = u.company_id
 
-                        AND responsible.ship_id = u.ship_id
+                          AND (
+                                responsible.role_id = 2
+
+                                OR (
+                                    responsible.role_id IN (3, 4)
+
+                                    AND responsible.ship_id = u.ship_id
+                                )
+                          )
 
                     )
-
-               )
-
-            WHERE u.user_id = $9::int
+              )
 
               AND $14::date >= CURRENT_DATE
 
               AND (
-
                     (
-
                         $10::text = 'training'
 
                         AND EXISTS (
@@ -1431,15 +1495,12 @@ export async function createDevelopmentPlan(req, res) {
                             WHERE pc.user_id = u.user_id
 
                               AND pc.course_id = $11::bigint
-
                         )
-
                     )
 
                     OR
 
                     (
-
                         $10::text = 'assessment'
 
                         AND EXISTS (
@@ -1451,30 +1512,26 @@ export async function createDevelopmentPlan(req, res) {
                             WHERE fa.user_id = u.user_id
 
                               AND fa.assessment_id = $12::uuid
-
                         )
-
                     )
-
               )
 
             `,
 
             [
-
                 ...scope.params,
 
-                userId,               // $9
+                userId,                // $9
 
-                gapType,              // $10
+                gapType,               // $10
 
-                gapCourseId,          // $11
+                gapCourseId,           // $11
 
-                gapAssessmentId,      // $12
+                gapAssessmentId,       // $12
 
-                responsibleUserId,    // $13
+                responsibleUserId,     // $13
 
-                dueDate               // $14
+                dueDate                // $14
 
             ]
 
@@ -1489,7 +1546,8 @@ export async function createDevelopmentPlan(req, res) {
 
         }
 
-        const seafarer = validationResult.rows[0];
+        const seafarer =
+            validationResult.rows[0];
 
         let enrollmentId = null;
 
@@ -1524,30 +1582,24 @@ export async function createDevelopmentPlan(req, res) {
                   AND deleted_at IS NULL
 
                   AND (
-
                         company_id IS NULL
 
                         OR company_id = $2::uuid
-
                   )
 
                   AND (
-
                         ship_id IS NULL
 
                         OR ship_id = $3::int
-
                   )
                 `,
 
                 [
-
                     courseId,
 
                     seafarer.company_id,
 
                     seafarer.ship_id
-
                 ]
 
             );
@@ -1562,7 +1614,7 @@ export async function createDevelopmentPlan(req, res) {
             }
 
             // -----------------------------------------------
-            // Insert new enrollment if it does not exist
+            // Insert enrollment if it does not exist
             // -----------------------------------------------
 
             const insertEnrollment = await client.query(
@@ -1571,49 +1623,60 @@ export async function createDevelopmentPlan(req, res) {
                 INSERT INTO public.course_enrollments (
 
                     course_id,
-                    user_id,
-                    enrolled_by,
-                    assigned,
-                    status,
-                    completion_status,
-                    enrolled_at,
-                    updated_at
 
+                    user_id,
+
+                    enrolled_by,
+
+                    assigned,
+
+                    status,
+
+                    completion_status,
+
+                    enrolled_at,
+
+                    updated_at
                 )
 
                 VALUES (
 
                     $1,
-                    $2,
-                    $3,
-                    TRUE,
-                    'enrolled',
-                    'in_progress',
-                    NOW(),
-                    NOW()
 
+                    $2,
+
+                    $3,
+
+                    TRUE,
+
+                    'enrolled',
+
+                    'in_progress',
+
+                    NOW(),
+
+                    NOW()
                 )
 
                 ON CONFLICT (course_id, user_id)
+
                 DO NOTHING
 
                 RETURNING id
                 `,
 
                 [
-
                     courseId,
 
                     userId,
 
                     createdBy
-
                 ]
 
             );
 
             // -----------------------------------------------
-            // Retrieve and lock the existing/new enrollment
+            // Retrieve and lock enrollment
             // -----------------------------------------------
 
             const enrollmentResult = await client.query(
@@ -1622,10 +1685,15 @@ export async function createDevelopmentPlan(req, res) {
                 SELECT
 
                     id,
+
                     course_id,
+
                     user_id,
+
                     assigned,
+
                     status,
+
                     completion_status
 
                 FROM public.course_enrollments
@@ -1638,11 +1706,9 @@ export async function createDevelopmentPlan(req, res) {
                 `,
 
                 [
-
                     courseId,
 
                     userId
-
                 ]
 
             );
@@ -1656,9 +1722,12 @@ export async function createDevelopmentPlan(req, res) {
 
             }
 
-            const enrollment = enrollmentResult.rows[0];
+            const enrollment =
+                enrollmentResult.rows[0];
 
-            // Do not reset previously completed training
+            // -----------------------------------------------
+            // Do not reset completed training
+            // -----------------------------------------------
 
             if (
                 enrollment.completion_status === "completed" ||
@@ -1672,7 +1741,9 @@ export async function createDevelopmentPlan(req, res) {
 
             }
 
-            // Do not silently reactivate cancelled enrollments
+            // -----------------------------------------------
+            // Do not reactivate cancelled enrollments
+            // -----------------------------------------------
 
             if (enrollment.status === "cancelled") {
 
@@ -1707,19 +1778,20 @@ export async function createDevelopmentPlan(req, res) {
 
                 );
 
-                assignmentStatus = "upgraded_to_assigned";
+                assignmentStatus =
+                    "upgraded_to_assigned";
 
             } else if (insertEnrollment.rowCount > 0) {
 
-                assignmentStatus = "new_assignment";
+                assignmentStatus =
+                    "new_assignment";
 
             } else {
 
-                assignmentStatus = "existing_assignment";
+                assignmentStatus =
+                    "existing_assignment";
 
             }
-
-            // Store enrollment reference in development plan
 
             enrollmentId = enrollment.id;
 
@@ -1757,30 +1829,24 @@ export async function createDevelopmentPlan(req, res) {
                   AND is_deleted = FALSE
 
                   AND (
-
                         company_id IS NULL
 
                         OR company_id = $2::uuid
-
                   )
 
                   AND (
-
                         ship_id IS NULL
 
                         OR ship_id = $3::int
-
                   )
                 `,
 
                 [
-
                     assessmentId,
 
                     seafarer.company_id,
 
                     seafarer.ship_id
-
                 ]
 
             );
@@ -1794,7 +1860,8 @@ export async function createDevelopmentPlan(req, res) {
 
             }
 
-            const assessment = assessmentResult.rows[0];
+            const assessment =
+                assessmentResult.rows[0];
 
             if (!assessment.is_published) {
 
@@ -1812,7 +1879,9 @@ export async function createDevelopmentPlan(req, res) {
             const attemptResult = await client.query(
 
                 `
-                SELECT COUNT(*)::int AS total_attempts
+                SELECT
+
+                    COUNT(*)::int AS total_attempts
 
                 FROM public.assessment_attempts
 
@@ -1822,11 +1891,9 @@ export async function createDevelopmentPlan(req, res) {
                 `,
 
                 [
-
                     assessmentId,
 
                     userId
-
                 ]
 
             );
@@ -1861,7 +1928,7 @@ export async function createDevelopmentPlan(req, res) {
             }
 
             // -----------------------------------------------
-            // Assign assessment if not already assigned
+            // Assign the assessment if not already assigned
             // -----------------------------------------------
 
             const insertAssignment = await client.query(
@@ -1880,7 +1947,6 @@ export async function createDevelopmentPlan(req, res) {
                     ship_id,
 
                     due_date
-
                 )
 
                 VALUES (
@@ -1902,13 +1968,13 @@ export async function createDevelopmentPlan(req, res) {
                 )
 
                 ON CONFLICT (assessment_id, user_id)
+
                 DO NOTHING
 
                 RETURNING assignment_id
                 `,
 
                 [
-
                     assessmentId,
 
                     userId,
@@ -1920,7 +1986,6 @@ export async function createDevelopmentPlan(req, res) {
                     seafarer.ship_id,
 
                     dueDate
-
                 ]
 
             );
@@ -1956,13 +2021,11 @@ export async function createDevelopmentPlan(req, res) {
                 `,
 
                 [
-
                     assessmentId,
 
                     userId,
 
                     seafarer.company_id
-
                 ]
 
             );
@@ -2018,6 +2081,8 @@ export async function createDevelopmentPlan(req, res) {
 
                 responsible_user_id,
 
+                responsible_role,
+
                 due_date,
 
                 note,
@@ -2025,7 +2090,6 @@ export async function createDevelopmentPlan(req, res) {
                 status,
 
                 created_by
-
             )
 
             VALUES (
@@ -2054,42 +2118,44 @@ export async function createDevelopmentPlan(req, res) {
 
                 $12,
 
+                $13,
+
                 'open',
 
-                $13
-
+                $14
             )
 
             RETURNING *
             `,
 
             [
+                userId,                   // $1
 
-                userId,
+                seafarer.company_id,       // $2
 
-                seafarer.company_id,
+                seafarer.ship_id,          // $3
 
-                seafarer.ship_id,
+                gapType,                  // $4
 
-                gapType,
+                gapCourseId,              // $5
 
-                gapCourseId,
+                gapAssessmentId,          // $6
 
-                gapAssessmentId,
+                actionType,               // $7
 
-                actionType,
+                enrollmentId,             // $8
 
-                enrollmentId,
+                assessmentId,             // $9
 
-                assessmentId,
+                responsibleUserId,        // $10
 
-                responsibleUserId,
+                responsibleRole,          // $11
 
-                dueDate,
+                dueDate,                  // $12
 
-                note,
+                note,                     // $13
 
-                createdBy
+                createdBy                 // $14
 
             ]
 
@@ -2137,7 +2203,7 @@ export async function createDevelopmentPlan(req, res) {
     } catch (error) {
 
         // ====================================================
-        // ROLLBACK EVERYTHING IF ANY OPERATION FAILS
+        // ROLLBACK IF ANY OPERATION FAILS
         // ====================================================
 
         if (client && transactionStarted) {
