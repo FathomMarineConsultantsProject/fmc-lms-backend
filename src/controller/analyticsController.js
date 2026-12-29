@@ -189,7 +189,7 @@ export function fmiScope(req) {
       crewStatus,
       from,
       to,
-      q.excludeTest === "true",
+      false,
     ],
 
     filters: {
@@ -200,7 +200,7 @@ export function fmiScope(req) {
       crewStatus,
       dateFrom: from,
       dateTo: to,
-      excludeTest: q.excludeTest === "true",
+      excludeTest: false,
     },
   };
 }
