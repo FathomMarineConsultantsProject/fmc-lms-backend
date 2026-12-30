@@ -10,7 +10,9 @@ import { requireAuth } from '../middleware/requireAuth.js';
 import {
   trackUnityCourseProgress,
   getUnityCourseProgress,
-  getUnifiedActivity
+  getUnifiedActivity,
+  trackUnityCourseOutcome,
+  getUnityCourseOutcomes,
 } from '../controller/unityCourseController.js';
 
 const router = express.Router();
@@ -85,4 +87,7 @@ router.get(
   requireAuth,
   getUnifiedActivity
 );
+router.post('/outcomes/track', trackUnityCourseOutcome);
+
+router.get('/outcomes', requireAuth, getUnityCourseOutcomes);
 export default router;
