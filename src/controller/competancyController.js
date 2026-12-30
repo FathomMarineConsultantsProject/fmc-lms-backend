@@ -187,160 +187,56 @@ export async function getUserCompetancyMatrixById(req, res) {
 //get all competancy matrix: filtered based on the role
 export async function getAllCompetancyMatrices(req, res) {
     try {
-
         const roleId = getRoleId(req);
-
-        // =====================================================
-        // 1. VALIDATE ROLE
-        // =====================================================
-
-        if (![1, 2, 3].includes(roleId)) {
-
-            return res.status(403).json({
-
-                message: "Forbidden role"
-
-            });
-
-        }
-
-        // =====================================================
-        // 2. RESOLVE COMPANY AND VESSEL SCOPE
-        // =====================================================
-
-        const {
-
-            company_id: scopedCompanyId,
-
-            ship_id: scopedShipId
-
-        } = getFetchScope(req);
+        const { company_id: scopedCompanyId, ship_id: scopedShipId } = getFetchScope(req);
 
         const requestedShipId = req.query.ship_id;
-
         let finalShipId = null;
-
         if (roleId === 3) {
 
-            // Sub Admin: Assigned vessel only
-
             finalShipId = scopedShipId;
-
         } else {
-
-            // Super Admin and Admin: Selected vessel
-
             finalShipId = requestedShipId || null;
-
         }
-
-        // =====================================================
-        // 3. BASE QUERY
-        // =====================================================
-
         let query = `
-            SELECT
-                m.*,
+            SELECT 
+                m.*, 
                 u.full_name AS name,
                 u.rank
-
             FROM user_competency_matrix m
-
-            JOIN users u
-                ON m.user_id = u.user_id
-
-            WHERE 1 = 1
+            JOIN users u ON m.user_id = u.user_id
+            WHERE 1=1
         `;
-
-        const queryParams = [];
-
+        let queryParams = [];
         let paramsCount = 0;
 
-        // =====================================================
-        // 4. COMPANY FILTER
-        //
-        // Super Admin: Selected company, if provided
-        // Admin: Authenticated company
-        // =====================================================
-
-        if (
-
-            roleId === 2 ||
-
-            (
-                roleId === 1 &&
-                scopedCompanyId
-            )
-
-        ) {
-
+        //role based filtering
+        if (roleId === 2) {
             paramsCount++;
-
-            query += `
-                AND m.company_id = $${paramsCount}
-            `;
-
+            query += ` AND m.company_id= $${paramsCount}`;
             queryParams.push(scopedCompanyId);
 
         }
-
-        // =====================================================
-        // 5. VESSEL FILTER
-        // =====================================================
-
         if (finalShipId) {
-
             paramsCount++;
-
-            query += `
-                AND m.ship_id = $${paramsCount}
-            `;
-
+            query += ` AND m.ship_id = $${paramsCount}`;
             queryParams.push(finalShipId);
-
         }
 
-        // =====================================================
-        // 6. EXECUTE QUERY
-        // =====================================================
+        if (![1, 2, 3].includes(roleId)) {
+            return res.status(403).json({ message: "Forbidden role" });
+        }
 
-        const result = await db.query(
-
-            query,
-
-            queryParams
-
-        );
-
-        // =====================================================
-        // 7. RETURN RESPONSE
-        // =====================================================
+        const result = await db.query(query, queryParams);
 
         return res.status(200).json({
-
             message: "Competency matrices fetched successfully",
-
             data: result.rows
-
         });
-
     } catch (error) {
-
-        console.error(
-            "getAllCompetancyMatrices error:",
-            error
-        );
-
-        return res.status(500).json({
-
-            message: "Server error",
-
-            error: error.message
-
-        });
-
+        console.error("getAllCompetencyMatrices error:", error);
+        return res.status(500).json({ message: "Server error", error: error.message });
     }
-
 }
 
 
