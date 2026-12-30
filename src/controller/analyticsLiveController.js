@@ -1773,23 +1773,68 @@ async function companyFleet(scope) {
   };
 }
 
-// Company Comparison
+// ============================================================
+// COMPANY COMPARISON
+// ============================================================
+
 async function companyComparison(scope) {
-  const rows = await q(
-    `${fmiCombinedCte}
-     SELECT p.company_id, p.company_name, ${PILLAR_SUMS("p")}
-       FROM fmi_per_crew p
-      GROUP BY p.company_id, p.company_name`,
-    withoutDates(scope)
-  );
-  const list = rows
-    .filter((r) => r.crew > 0)
-    .map((r) => {
-      const p = pillarsFromSums(r);
-      return { companyId: r.company_id, name: r.company_name, crew: r.crew, ...p, weakest: weakestPillar(p) };
-    })
-    .sort((a, b) => b.crew - a.crew);
-  return { companies: list, pillars: PILLARS };
+
+    const rows = await q(
+
+        `
+        ${getPillarCombinedCte(scope)}
+
+        SELECT
+            p.company_id,
+            p.company_name,
+
+            ${PILLAR_SUMS("p")}
+
+        FROM fmi_per_crew p
+
+        GROUP BY
+            p.company_id,
+            p.company_name
+        `,
+
+        withoutDates(scope)
+
+    );
+
+    const list = rows
+
+        .filter((r) => r.crew > 0)
+
+        .map((r) => {
+
+            const p = pillarsFromSums(r);
+
+            return {
+
+                companyId: r.company_id,
+
+                name: r.company_name,
+
+                crew: r.crew,
+
+                ...p,
+
+                weakest: weakestPillar(p)
+
+            };
+
+        })
+
+        .sort((a, b) => b.crew - a.crew);
+
+    return {
+
+        companies: list,
+
+        pillars: PILLARS
+
+    };
+
 }
 
 // ============================================================
@@ -2728,22 +2773,71 @@ async function seamiles(scope) {
 // ------------------------------------------------------------
 // ROUTER ENTRY POINTS
 // ------------------------------------------------------------
+// ============================================================
+// COMPETENCY PILLAR SCOPE
+// ============================================================
+
+const withCompetencyPillars = (handler) => {
+
+    return (scope, req) => {
+
+        return handler(
+
+            {
+                ...scope,
+
+                matrixPillars: true
+            },
+
+            req
+
+        );
+
+    };
+
+};
+
+// ============================================================
+// ROUTER ENTRY POINTS
+// ============================================================
+
 export const SECTIONS = {
-  snapshot,
-  trainingTrend,
-  incidentRequests,
-  pillars,
-  pillarTrends,
-  readiness,
-  companies,
-  companyFleet,
-  companyComparison,
-  departments,
-  rankMatrix,
-  certificates,
-  attention,
-  topGaps,
-  seamiles,
+
+    snapshot,
+
+    trainingTrend,
+
+    incidentRequests,
+
+    // Certificate-based competency pillars
+    pillars: withCompetencyPillars(pillars),
+
+    // Historical pillar performance
+    pillarTrends: withCompetencyPillars(pillarTrends),
+
+    readiness,
+
+    companies,
+
+    companyFleet,
+
+    // Company-wise pillar comparison
+    companyComparison: withCompetencyPillars(companyComparison),
+
+    // Department-wise pillar comparison
+    departments: withCompetencyPillars(departments),
+
+    // Rank-wise pillar performance
+    rankMatrix: withCompetencyPillars(rankMatrix),
+
+    certificates,
+
+    attention,
+
+    topGaps,
+
+    seamiles
+
 };
 
 export const getAnalyticsLiveSection = async (req, res) => {
