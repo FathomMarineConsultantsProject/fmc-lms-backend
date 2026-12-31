@@ -53,7 +53,7 @@ router.patch(
 
 router.get(
     "/results",
-    allowRoles(1, 2),
+    allowRoles(1, 2,3,4),
     getSeaMilesResults
 );
 

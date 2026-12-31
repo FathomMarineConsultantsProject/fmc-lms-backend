@@ -1042,6 +1042,15 @@ export const getMySeaMiles = async (req, res) => {
 // GET SEAMILES RESULTS SO FAR
 // ======================================================
 
+// ======================================================
+// GET SEAMILES RESULTS SO FAR
+//
+// ROLE 1: ALL USERS
+// ROLE 2: OWN COMPANY CREW
+// ROLE 3: OWN ACTIVITIES
+// ROLE 4: OWN ACTIVITIES
+// ======================================================
+
 export const getSeaMilesResults = async (
     req,
     res
@@ -1049,12 +1058,28 @@ export const getSeaMilesResults = async (
 
     try {
 
+        // ==================================================
+        // RESOLVE CURRENT USER AND COMPANY
+        // ==================================================
+
         const scope = await resolveSeaMilesCompany(
             req
         );
 
+        const userId = scope.userId;
+
+        const roleId = Number(scope.roleId);
+
+        const isSuperAdmin = roleId === 1;
+
+        const isAdmin = roleId === 2;
+
+        const isPersonal =
+            roleId === 3 ||
+            roleId === 4;
+
         if (
-            ![1, 2].includes(Number(scope.roleId))
+            ![1, 2, 3, 4].includes(roleId)
         ) {
             throw createHttpError(
                 403,
@@ -1062,42 +1087,62 @@ export const getSeaMilesResults = async (
             );
         }
 
-        const companyId = scope.companyId ?? null;
+
+        // ==================================================
+        // RESOLVE COMPANY FILTER
+        // ==================================================
+
+        const companyId = isPersonal
+            ? null
+            : scope.companyId ?? null;
+
+        if (isAdmin && !companyId) {
+            throw createHttpError(
+                403,
+                "No company assigned to this administrator"
+            );
+        }
 
 
         // ==================================================
-        // VALIDATE SHIP FILTER
+        // RESOLVE SHIP FILTER
+        //
+        // SUPERADMIN AND ADMIN ONLY
         // ==================================================
-
-        const rawShipId = req.query.shipId;
 
         let shipId = null;
 
-        if (
-            rawShipId != null &&
-            rawShipId !== ""
-        ) {
+        if (isSuperAdmin || isAdmin) {
+
+            const rawShipId =
+                req.query.shipId;
 
             if (
-                typeof rawShipId !== "string" ||
-                !/^[1-9]\d*$/.test(rawShipId)
+                rawShipId != null &&
+                rawShipId !== ""
             ) {
-                throw createHttpError(
-                    400,
-                    "Invalid shipId"
-                );
-            }
 
-            shipId = Number(rawShipId);
+                if (
+                    typeof rawShipId !== "string" ||
+                    !/^[1-9]\d*$/.test(rawShipId)
+                ) {
+                    throw createHttpError(
+                        400,
+                        "Invalid shipId"
+                    );
+                }
 
-            if (
-                !Number.isSafeInteger(shipId) ||
-                shipId > 2147483647
-            ) {
-                throw createHttpError(
-                    400,
-                    "Invalid shipId"
-                );
+                shipId = Number(rawShipId);
+
+                if (
+                    !Number.isSafeInteger(shipId) ||
+                    shipId > 2147483647
+                ) {
+                    throw createHttpError(
+                        400,
+                        "Invalid shipId"
+                    );
+                }
             }
         }
 
@@ -1115,7 +1160,101 @@ export const getSeaMilesResults = async (
 
 
         // ==================================================
-        // FETCH RESULTS FROM SEAMILES LEDGER
+        // ROLE-WISE QUERY CONDITIONS
+        // ==================================================
+
+        const conditions = [
+            "sl.event_type = ANY($1::text[])",
+        ];
+
+        const params = [
+            eventTypes,
+        ];
+
+
+        // ==================================================
+        // SUPERADMIN
+        //
+        // ALL USERS
+        // ALL ROLES
+        // OPTIONAL COMPANY AND SHIP FILTER
+        // ==================================================
+
+        if (isSuperAdmin) {
+
+            if (companyId) {
+
+                params.push(companyId);
+
+                conditions.push(
+                    `sl.company_id = $${params.length}::uuid`
+                );
+            }
+
+            if (shipId !== null) {
+
+                params.push(shipId);
+
+                conditions.push(
+                    `sl.ship_id = $${params.length}::int`
+                );
+            }
+        }
+
+
+        // ==================================================
+        // ADMIN
+        //
+        // OWN COMPANY CREW ONLY
+        // OPTIONAL SHIP FILTER
+        // ==================================================
+
+        else if (isAdmin) {
+
+            conditions.push(
+                "u.role_id = 4"
+            );
+
+            params.push(companyId);
+
+            conditions.push(
+                `u.company_id = $${params.length}::uuid`
+            );
+
+            conditions.push(
+                `sl.company_id = $${params.length}::uuid`
+            );
+
+            if (shipId !== null) {
+
+                params.push(shipId);
+
+                conditions.push(
+                    `sl.ship_id = $${params.length}::int`
+                );
+            }
+        }
+
+
+        // ==================================================
+        // SUBADMIN AND CREW
+        //
+        // ONLY THEIR OWN ACTIVITIES
+        // NO COMPANY OR SHIP RESTRICTIONS
+        // ==================================================
+
+        else if (isPersonal) {
+
+            params.push(userId);
+
+            conditions.push(
+                `sl.user_id = $${params.length}::bigint`
+            );
+        }
+
+
+        // ==================================================
+        // FETCH REAL SEAMILES RESULTS
         // ==================================================
 
         const result = await db.query(
@@ -1142,19 +1281,7 @@ export const getSeaMilesResults = async (
                 INNER JOIN public.users u
                     ON u.user_id = sl.user_id
 
-                WHERE u.role_id = 4
-
-                    AND sl.event_type = ANY($1::text[])
-
-                    AND (
-                        $2::uuid IS NULL
-                        OR sl.company_id = $2::uuid
-                    )
-
-                    AND (
-                        $3::int IS NULL
-                        OR sl.ship_id = $3::int
-                    )
+                WHERE ${conditions.join(" AND ")}
 
                 GROUP BY
                     sl.event_type
@@ -1192,16 +1319,12 @@ export const getSeaMilesResults = async (
             ORDER BY
                 events.sort_order
             `,
-            [
-                eventTypes,
-                companyId,
-                shipId,
-            ]
+            params
         );
 
 
         // ==================================================
-        // NORMALIZE RESPONSE
+        // NORMALIZE RESULTS
         // ==================================================
 
         const data = result.rows.map((row) => ({
@@ -1223,7 +1346,7 @@ export const getSeaMilesResults = async (
 
 
         // ==================================================
-        // RETURN RESPONSE
+        // RESPONSE
         // ==================================================
 
         return res.status(200).json({
@@ -1232,9 +1355,21 @@ export const getSeaMilesResults = async (
 
             data,
 
+            scope: isSuperAdmin
+                ? "ALL_USERS"
+                : isAdmin
+                    ? "COMPANY_CREW"
+                    : "PERSONAL",
+
             filters: {
+
                 companyId,
+
                 shipId,
+
+                userId: isPersonal
+                    ? userId
+                    : null,
             },
         });
 
