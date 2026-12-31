@@ -1689,3 +1689,688 @@ export const updateSeaMilesRule = async (req, res) => {
         });
     }
 };
+
+
+// ======================================================
+// GET SEAMILES INFORMATION
+// ======================================================
+
+export const getSeaMilesInformation = async (
+    req,
+    res
+) => {
+
+    try {
+
+        const scope = await resolveSeaMilesCompany(
+            req
+        );
+
+        const companyId = scope.companyId ?? null;
+
+        const result = await db.query(
+            `
+            WITH effective_information AS (
+
+                -- General information with optional
+                -- company-specific overrides
+
+                SELECT
+                    g.id,
+
+                    g.section,
+
+                    COALESCE(
+                        o.title,
+                        g.title
+                    ) AS title,
+
+                    COALESCE(
+                        o.description,
+                        g.description
+                    ) AS description,
+
+                    COALESCE(
+                        o.company_id,
+                        g.company_id
+                    ) AS company_id,
+
+                    CASE
+                        WHEN o.id IS NOT NULL
+                        THEN g.id
+                        ELSE NULL
+                    END AS global_information_id,
+
+                    CASE
+                        WHEN o.id IS NOT NULL
+                        THEN 'COMPANY_OVERRIDE'
+                        ELSE 'GLOBAL'
+                    END AS source,
+
+                    COALESCE(
+                        o.updated_at,
+                        g.updated_at
+                    ) AS updated_at
+
+                FROM public.seamiles_information g
+
+                LEFT JOIN public.seamiles_information o
+                    ON o.global_information_id = g.id
+                    AND o.company_id = $1::uuid
+
+                WHERE g.company_id IS NULL
+
+                    AND g.global_information_id IS NULL
+
+                    AND g.deleted_at IS NULL
+
+                    AND (
+                        o.id IS NULL
+                        OR o.deleted_at IS NULL
+                    )
+
+                UNION ALL
+
+                -- Independent company-specific records
+
+                SELECT
+                    i.id,
+                    i.section,
+                    i.title,
+                    i.description,
+                    i.company_id,
+                    i.global_information_id,
+
+                    'COMPANY' AS source,
+
+                    i.updated_at
+
+                FROM public.seamiles_information i
+
+                WHERE i.company_id = $1::uuid
+
+                    AND i.global_information_id IS NULL
+
+                    AND i.deleted_at IS NULL
+            )
+
+            SELECT *
+            FROM effective_information
+            ORDER BY id ASC
+            `,
+            [companyId]
+        );
+
+        const rewards = result.rows.filter(
+            (row) => row.section === "REWARDS"
+        );
+
+        const limits = result.rows.filter(
+            (row) => row.section === "LIMITS"
+        );
+
+        return res.status(200).json({
+            success: true,
+
+            company_id: companyId,
+
+            can_edit: [1, 2].includes(
+                Number(scope.roleId)
+            ),
+
+            data: {
+                rewards,
+                limits,
+            },
+        });
+
+    } catch (error) {
+
+        return handleSeaMilesInformationError(
+            res,
+            error,
+            "getSeaMilesInformation"
+        );
+    }
+};
+
+
+// ======================================================
+// CREATE SEAMILES INFORMATION
+// ======================================================
+
+export const createSeaMilesInformation = async (
+    req,
+    res
+) => {
+
+    try {
+
+        const scope = await resolveSeaMilesCompany(
+            req,
+            true
+        );
+
+        const companyId = scope.companyId ?? null;
+
+        const section =
+            validateSeaMilesInformationSection(
+                req.body?.section
+            );
+
+        const title =
+            validateSeaMilesInformationTitle(
+                req.body?.title
+            );
+
+        const description =
+            validateSeaMilesInformationDescription(
+                req.body?.description
+            );
+
+        const result = await db.query(
+            `
+            INSERT INTO public.seamiles_information (
+                company_id,
+                global_information_id,
+                section,
+                title,
+                description,
+                created_by,
+                updated_by
+            )
+
+            VALUES (
+                $1,
+                NULL,
+                $2,
+                $3,
+                $4,
+                $5,
+                $5
+            )
+
+            RETURNING
+                id,
+                company_id,
+                global_information_id,
+                section,
+                title,
+                description,
+                created_at,
+                updated_at
+            `,
+            [
+                companyId,
+                section,
+                title,
+                description,
+                scope.userId,
+            ]
+        );
+
+        return res.status(201).json({
+            success: true,
+
+            message:
+                "SeaMiles information added successfully",
+
+            data: {
+                ...result.rows[0],
+
+                source: companyId
+                    ? "COMPANY"
+                    : "GLOBAL",
+            },
+        });
+
+    } catch (error) {
+
+        return handleSeaMilesInformationError(
+            res,
+            error,
+            "createSeaMilesInformation"
+        );
+    }
+};
+
+
+// ======================================================
+// UPDATE SEAMILES INFORMATION
+// ======================================================
+
+export const updateSeaMilesInformation = async (
+    req,
+    res
+) => {
+
+    try {
+
+        const scope = await resolveSeaMilesCompany(
+            req,
+            true
+        );
+
+        const companyId = scope.companyId ?? null;
+
+        const id = validateSeaMilesInformationId(
+            req.params.id
+        );
+
+        const {
+            title,
+            description,
+        } = req.body ?? {};
+
+        if (
+            title === undefined &&
+            description === undefined
+        ) {
+            return res.status(400).json({
+                success: false,
+                message:
+                    "Provide a title or description to update",
+            });
+        }
+
+        const updatedTitle =
+            title !== undefined
+                ? validateSeaMilesInformationTitle(
+                    title
+                )
+                : null;
+
+        const updatedDescription =
+            description !== undefined
+                ? validateSeaMilesInformationDescription(
+                    description
+                )
+                : null;
+
+
+        // ==================================================
+        // UPDATE A RECORD OWNED BY THE SELECTED SCOPE
+        // ==================================================
+
+        const directResult = await db.query(
+            `
+            UPDATE public.seamiles_information
+
+            SET
+                title = COALESCE(
+                    $1,
+                    title
+                ),
+
+                description = COALESCE(
+                    $2,
+                    description
+                ),
+
+                updated_by = $3,
+
+                updated_at = NOW()
+
+            WHERE id = $4
+
+                AND company_id IS NOT DISTINCT FROM $5::uuid
+
+                AND global_information_id IS NULL
+
+                AND deleted_at IS NULL
+
+            RETURNING
+                id,
+                company_id,
+                global_information_id,
+                section,
+                title,
+                description,
+                updated_at
+            `,
+            [
+                updatedTitle,
+                updatedDescription,
+                scope.userId,
+                id,
+                companyId,
+            ]
+        );
+
+        if (directResult.rowCount) {
+
+            return res.status(200).json({
+                success: true,
+
+                message:
+                    "SeaMiles information updated successfully",
+
+                data: {
+                    ...directResult.rows[0],
+
+                    source: companyId
+                        ? "COMPANY"
+                        : "GLOBAL",
+                },
+            });
+        }
+
+
+        // ==================================================
+        // CREATE OR UPDATE COMPANY OVERRIDE
+        // ==================================================
+
+        if (companyId) {
+
+            const overrideResult = await db.query(
+                `
+                INSERT INTO public.seamiles_information AS target (
+                    company_id,
+                    global_information_id,
+                    section,
+                    title,
+                    description,
+                    created_by,
+                    updated_by
+                )
+
+                SELECT
+                    $1::uuid,
+
+                    g.id,
+
+                    g.section,
+
+                    COALESCE(
+                        $2::text,
+                        g.title
+                    ),
+
+                    COALESCE(
+                        $3::text,
+                        g.description
+                    ),
+
+                    $4,
+
+                    $4
+
+                FROM public.seamiles_information g
+
+                WHERE g.id = $5
+
+                    AND g.company_id IS NULL
+
+                    AND g.global_information_id IS NULL
+
+                    AND g.deleted_at IS NULL
+
+                ON CONFLICT (
+                    company_id,
+                    global_information_id
+                )
+
+                WHERE global_information_id IS NOT NULL
+
+                DO UPDATE SET
+
+                    title = COALESCE(
+                        $2::text,
+                        target.title
+                    ),
+
+                    description = COALESCE(
+                        $3::text,
+                        target.description
+                    ),
+
+                    updated_by = $4,
+
+                    updated_at = NOW()
+
+                WHERE target.deleted_at IS NULL
+
+                RETURNING
+
+                    global_information_id AS id,
+
+                    company_id,
+
+                    global_information_id,
+
+                    section,
+
+                    title,
+
+                    description,
+
+                    updated_at
+                `,
+                [
+                    companyId,
+                    updatedTitle,
+                    updatedDescription,
+                    scope.userId,
+                    id,
+                ]
+            );
+
+            if (overrideResult.rowCount) {
+
+                return res.status(200).json({
+                    success: true,
+
+                    message:
+                        "Company-specific SeaMiles information updated successfully",
+
+                    data: {
+                        ...overrideResult.rows[0],
+
+                        source: "COMPANY_OVERRIDE",
+                    },
+                });
+            }
+        }
+
+
+        // ==================================================
+        // RECORD NOT FOUND
+        // ==================================================
+
+        return res.status(404).json({
+            success: false,
+
+            message:
+                "SeaMiles information not found in the selected scope",
+        });
+
+    } catch (error) {
+
+        return handleSeaMilesInformationError(
+            res,
+            error,
+            "updateSeaMilesInformation"
+        );
+    }
+};
+
+
+// ======================================================
+// DELETE SEAMILES INFORMATION
+// ======================================================
+
+export const deleteSeaMilesInformation = async (
+    req,
+    res
+) => {
+
+    try {
+
+        const scope = await resolveSeaMilesCompany(
+            req,
+            true
+        );
+
+        const companyId = scope.companyId ?? null;
+
+        const id = validateSeaMilesInformationId(
+            req.params.id
+        );
+
+
+        // ==================================================
+        // DELETE A RECORD OWNED BY THE SELECTED SCOPE
+        // ==================================================
+
+        const directResult = await db.query(
+            `
+            UPDATE public.seamiles_information
+
+            SET
+                deleted_at = NOW(),
+
+                updated_at = NOW(),
+
+                updated_by = $1
+
+            WHERE id = $2
+
+                AND company_id IS NOT DISTINCT FROM $3::uuid
+
+                AND global_information_id IS NULL
+
+                AND deleted_at IS NULL
+
+            RETURNING id
+            `,
+            [
+                scope.userId,
+                id,
+                companyId,
+            ]
+        );
+
+        if (directResult.rowCount) {
+
+            return res.status(200).json({
+                success: true,
+
+                message:
+                    "SeaMiles information deleted successfully",
+
+                data: {
+                    id: directResult.rows[0].id,
+                },
+            });
+        }
+
+
+        // ==================================================
+        // HIDE GENERAL INFORMATION FOR SELECTED COMPANY
+        // ==================================================
+
+        if (companyId) {
+
+            const overrideResult = await db.query(
+                `
+                INSERT INTO public.seamiles_information AS target (
+                    company_id,
+                    global_information_id,
+                    section,
+                    title,
+                    description,
+                    created_by,
+                    updated_by,
+                    deleted_at
+                )
+
+                SELECT
+                    $1::uuid,
+
+                    g.id,
+
+                    g.section,
+
+                    g.title,
+
+                    g.description,
+
+                    $2,
+
+                    $2,
+
+                    NOW()
+
+                FROM public.seamiles_information g
+
+                WHERE g.id = $3
+
+                    AND g.company_id IS NULL
+
+                    AND g.global_information_id IS NULL
+
+                    AND g.deleted_at IS NULL
+
+                ON CONFLICT (
+                    company_id,
+                    global_information_id
+                )
+
+                WHERE global_information_id IS NOT NULL
+
+                DO UPDATE SET
+
+                    deleted_at = NOW(),
+
+                    updated_at = NOW(),
+
+                    updated_by = $2
+
+                WHERE target.deleted_at IS NULL
+
+                RETURNING
+                    global_information_id AS id
+                `,
+                [
+                    companyId,
+                    scope.userId,
+                    id,
+                ]
+            );
+
+            if (overrideResult.rowCount) {
+
+                return res.status(200).json({
+                    success: true,
+
+                    message:
+                        "SeaMiles information removed for the selected company",
+
+                    data: {
+                        id: overrideResult.rows[0].id,
+                    },
+                });
+            }
+        }
+
+
+        // ==================================================
+        // RECORD NOT FOUND
+        // ==================================================
+
+        return res.status(404).json({
+            success: false,
+
+            message:
+                "SeaMiles information not found in the selected scope",
+        });
+
+    } catch (error) {
+
+        return handleSeaMilesInformationError(
+            res,
+            error,
+            "deleteSeaMilesInformation"
+        );
+    }
+};
