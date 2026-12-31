@@ -73,7 +73,148 @@ const createHttpError = (status, message) => {
 
     return error;
 };
+// ======================================================
+// SEAMILES INFORMATION VALIDATIONS
+// ======================================================
 
+const SEAMILES_INFORMATION_SECTIONS = [
+    "REWARDS",
+    "LIMITS",
+];
+
+
+// ======================================================
+// VALIDATE INFORMATION ID
+// ======================================================
+
+const validateSeaMilesInformationId = (value) => {
+
+    const id = String(value ?? "").trim();
+
+    if (
+        !/^[1-9]\d{0,18}$/.test(id) ||
+        BigInt(id) > 9223372036854775807n
+    ) {
+        throw createHttpError(
+            400,
+            "Invalid information ID"
+        );
+    }
+
+    return id;
+};
+
+
+// ======================================================
+// VALIDATE SECTION
+// ======================================================
+
+const validateSeaMilesInformationSection = (
+    value
+) => {
+
+    const section = String(
+        value ?? ""
+    ).trim().toUpperCase();
+
+    if (
+        !SEAMILES_INFORMATION_SECTIONS.includes(section)
+    ) {
+        throw createHttpError(
+            400,
+            "Section must be REWARDS or LIMITS"
+        );
+    }
+
+    return section;
+};
+
+
+// ======================================================
+// VALIDATE TITLE
+// ======================================================
+
+const validateSeaMilesInformationTitle = (
+    value
+) => {
+
+    if (typeof value !== "string") {
+        throw createHttpError(
+            400,
+            "Title is required"
+        );
+    }
+
+    const title = value.trim();
+
+    if (!title || title.length > 255) {
+        throw createHttpError(
+            400,
+            "Title must contain between 1 and 255 characters"
+        );
+    }
+
+    return title;
+};
+
+
+// ======================================================
+// VALIDATE DESCRIPTION
+// ======================================================
+
+const validateSeaMilesInformationDescription = (
+    value
+) => {
+
+    if (typeof value !== "string") {
+        throw createHttpError(
+            400,
+            "Description is required"
+        );
+    }
+
+    const description = value.trim();
+
+    if (
+        !description ||
+        description.length > 5000
+    ) {
+        throw createHttpError(
+            400,
+            "Description must contain between 1 and 5000 characters"
+        );
+    }
+
+    return description;
+};
+
+
+// ======================================================
+// INFORMATION ERROR HANDLER
+// ======================================================
+
+const handleSeaMilesInformationError = (
+    res,
+    error,
+    functionName
+) => {
+
+    console.error(
+        `${functionName} error:`,
+        error
+    );
+
+    return res.status(
+        error.status || 500
+    ).json({
+
+        success: false,
+
+        message: error.status
+            ? error.message
+            : "Failed to process SeaMiles information",
+    });
+};
 // ======================================================
 // RESOLVE COMPANY AND VALIDATE ACCESS
 // ======================================================
@@ -897,7 +1038,225 @@ export const getMySeaMiles = async (req, res) => {
         });
     }
 };
+// ======================================================
+// GET SEAMILES RESULTS SO FAR
+// ======================================================
 
+export const getSeaMilesResults = async (
+    req,
+    res
+) => {
+
+    try {
+
+        const scope = await resolveSeaMilesCompany(
+            req
+        );
+
+        if (
+            ![1, 2].includes(Number(scope.roleId))
+        ) {
+            throw createHttpError(
+                403,
+                "Access denied"
+            );
+        }
+
+        const companyId = scope.companyId ?? null;
+
+
+        // ==================================================
+        // VALIDATE SHIP FILTER
+        // ==================================================
+
+        const rawShipId = req.query.shipId;
+
+        let shipId = null;
+
+        if (
+            rawShipId != null &&
+            rawShipId !== ""
+        ) {
+
+            if (
+                typeof rawShipId !== "string" ||
+                !/^[1-9]\d*$/.test(rawShipId)
+            ) {
+                throw createHttpError(
+                    400,
+                    "Invalid shipId"
+                );
+            }
+
+            shipId = Number(rawShipId);
+
+            if (
+                !Number.isSafeInteger(shipId) ||
+                shipId > 2147483647
+            ) {
+                throw createHttpError(
+                    400,
+                    "Invalid shipId"
+                );
+            }
+        }
+
+
+        // ==================================================
+        // SUPPORTED EVENT TYPES
+        // ==================================================
+
+        const eventTypes = [
+            "TRAINING_COMPLETED",
+            "ASSESSMENT_PASSED",
+            "CERTIFICATE_ISSUED",
+            "AI_USED",
+        ];
+
+
+        // ==================================================
+        // FETCH RESULTS FROM SEAMILES LEDGER
+        // ==================================================
+
+        const result = await db.query(
+            `
+            WITH recorded_results AS (
+
+                SELECT
+
+                    sl.event_type,
+
+                    COUNT(*) AS results_so_far,
+
+                    COUNT(
+                        DISTINCT sl.user_id
+                    ) AS unique_users,
+
+                    COALESCE(
+                        SUM(sl.seamiles),
+                        0
+                    ) AS total_seamiles
+
+                FROM public.seamiles_ledger sl
+
+                INNER JOIN public.users u
+                    ON u.user_id = sl.user_id
+
+                WHERE u.role_id = 4
+
+                    AND sl.event_type = ANY($1::text[])
+
+                    AND (
+                        $2::uuid IS NULL
+                        OR sl.company_id = $2::uuid
+                    )
+
+                    AND (
+                        $3::int IS NULL
+                        OR sl.ship_id = $3::int
+                    )
+
+                GROUP BY
+                    sl.event_type
+            )
+
+            SELECT
+
+                events.event_type,
+
+                COALESCE(
+                    rr.results_so_far,
+                    0
+                ) AS results_so_far,
+
+                COALESCE(
+                    rr.unique_users,
+                    0
+                ) AS unique_users,
+
+                COALESCE(
+                    rr.total_seamiles,
+                    0
+                ) AS total_seamiles
+
+            FROM UNNEST(
+                $1::text[]
+            ) WITH ORDINALITY AS events (
+                event_type,
+                sort_order
+            )
+
+            LEFT JOIN recorded_results rr
+                ON rr.event_type = events.event_type
+
+            ORDER BY
+                events.sort_order
+            `,
+            [
+                eventTypes,
+                companyId,
+                shipId,
+            ]
+        );
+
+
+        // ==================================================
+        // NORMALIZE RESPONSE
+        // ==================================================
+
+        const data = result.rows.map((row) => ({
+
+            event_type: row.event_type,
+
+            results_so_far: Number(
+                row.results_so_far
+            ),
+
+            unique_users: Number(
+                row.unique_users
+            ),
+
+            total_seamiles: Number(
+                row.total_seamiles
+            ),
+        }));
+
+
+        // ==================================================
+        // RETURN RESPONSE
+        // ==================================================
+
+        return res.status(200).json({
+
+            success: true,
+
+            data,
+
+            filters: {
+                companyId,
+                shipId,
+            },
+        });
+
+    } catch (error) {
+
+        console.error(
+            "getSeaMilesResults error:",
+            error
+        );
+
+        return res.status(
+            error.status || 500
+        ).json({
+
+            success: false,
+
+            message: error.status
+                ? error.message
+                : "Failed to fetch SeaMiles results",
+        });
+    }
+};
 // =====================================================
 // GET CURRENT USER SEAMILES WALLET
 // =====================================================
@@ -1814,9 +2173,7 @@ export const getSeaMilesInformation = async (
 
             company_id: companyId,
 
-            can_edit: [1, 2].includes(
-                Number(scope.roleId)
-            ),
+            can_edit: scope.canEdit,
 
             data: {
                 rewards,
