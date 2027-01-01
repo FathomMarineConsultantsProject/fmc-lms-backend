@@ -458,3 +458,1018 @@ export const getUsersWithRecentActivity = async (req, res) => {
 
 
 
+// ============================================================
+// GET GENERAL ALERTS
+// GET /api/dashboard/general-alerts
+// ============================================================
+
+export async function getGeneralAlerts(req, res) {
+  try {
+    const { roleId, companyId } =
+      getOperationalDashboardScope(req);
+
+    const query = `
+      ${OPERATIONAL_DASHBOARD_CTE},
+
+      expired_companies AS (
+
+        SELECT
+          c.company_id,
+          c.company_name
+
+        FROM scoped_companies c
+
+        WHERE c.is_active = TRUE
+
+          AND EXISTS (
+
+            SELECT 1
+
+            FROM company_subscriptions cs
+
+            WHERE cs.company_id = c.company_id
+
+              AND cs.end_date < CURRENT_DATE
+
+          )
+
+          AND NOT EXISTS (
+
+            SELECT 1
+
+            FROM company_subscriptions cs
+
+            WHERE cs.company_id = c.company_id
+
+              AND cs.start_date <= CURRENT_DATE
+
+              AND cs.end_date >= CURRENT_DATE
+
+              AND LOWER(cs.status) = 'active'
+
+          )
+
+      ),
+
+      upcoming_officers AS (
+
+        SELECT *
+
+        FROM scoped_crew
+
+        WHERE UPPER(
+          TRIM(COALESCE(rank, ''))
+        ) IN (
+
+          'MASTER',
+          'MSTR',
+          'CAPTAIN',
+
+          'CHIEF OFFICER',
+          'CHIEF MATE',
+          'C/O',
+
+          'CHIEF ENGINEER',
+          'C/E',
+
+          'SECOND ENGINEER',
+          '2ND ENGINEER',
+          '2/E'
+
+        )
+
+        AND LOWER(
+          COALESCE(status, '')
+        ) = 'onboard'
+
+        AND ship_id IS NOT NULL
+
+        AND disembarkation_date::date
+          BETWEEN CURRENT_DATE
+
+          AND CURRENT_DATE + 30
+
+      ),
+
+      zero_completion_ships AS (
+
+        SELECT *
+
+        FROM ship_training_summary
+
+        WHERE training_assigned > 0
+
+          AND training_completed = 0
+
+      ),
+
+      inactive_ships AS (
+
+        SELECT *
+
+        FROM ship_training_summary
+
+        WHERE last_training_activity_at
+
+          < NOW() - INTERVAL '45 days'
+
+      ),
+
+      ready_with_failed_assessments AS (
+
+        SELECT DISTINCT
+
+          r.user_id
+
+        FROM classified_readiness r
+
+        INNER JOIN latest_evaluated_attempts aa
+
+          ON aa.user_id = r.user_id
+
+        WHERE r.readiness_status = 'ready'
+
+          AND aa.is_passed = FALSE
+
+      ),
+
+      unreviewed_assessments AS (
+
+        SELECT *
+
+        FROM assessment_facts
+
+        WHERE status = 'evaluated'
+
+          AND reviewed_by IS NULL
+
+      )
+
+      SELECT
+
+        (
+          SELECT COUNT(*)::int
+          FROM expired_companies
+        ) AS expired_company_count,
+
+        (
+          SELECT COUNT(*)::int
+
+          FROM scoped_crew u
+
+          INNER JOIN expired_companies c
+
+            ON c.company_id = u.company_id
+
+        ) AS expired_company_crew,
+
+        (
+          SELECT COUNT(*)::int
+          FROM upcoming_officers
+        ) AS upcoming_officer_count,
+
+        (
+          SELECT COUNT(*)::int
+          FROM zero_completion_ships
+        ) AS zero_completion_ship_count,
+
+        (
+          SELECT COALESCE(
+            SUM(training_assigned),
+            0
+          )::int
+
+          FROM zero_completion_ships
+
+        ) AS zero_completion_assignments,
+
+        (
+          SELECT COUNT(*)::int
+          FROM inactive_ships
+        ) AS inactive_ship_count,
+
+        (
+          SELECT COUNT(*)::int
+
+          FROM classified_readiness
+
+          WHERE readiness_status = 'ready'
+
+        ) AS fully_ready_count,
+
+        (
+          SELECT COUNT(*)::int
+
+          FROM ready_with_failed_assessments
+
+        ) AS ready_failed_assessment_count,
+
+        (
+          SELECT COUNT(*)::int
+
+          FROM unreviewed_assessments
+
+        ) AS unreviewed_assessment_count
+
+    `;
+
+    const result = await db.query(query, [
+      companyId,
+    ]);
+
+    const data = result.rows[0];
+
+    const alerts = [
+
+      {
+        key: "expired_subscriptions",
+
+        title:
+          roleId === 1
+            ? `${data.expired_company_count} companies still active after subscription expiry`
+            : "Your company subscription has expired",
+
+        description:
+          `${data.expired_company_crew} seafarers belong to the affected companies.`,
+
+        count: data.expired_company_count,
+
+        severity: "critical",
+
+        unit: "companies",
+      },
+
+      {
+        key: "upcoming_officer_disembarkation",
+
+        title:
+          `${data.upcoming_officer_count} senior officers scheduled to disembark within 30 days`,
+
+        description:
+          "Masters, chief officers, chief engineers and second engineers. Relief arrangements are not currently tracked.",
+
+        count: data.upcoming_officer_count,
+
+        severity: "high",
+
+        unit: "seafarers",
+      },
+
+      {
+        key: "ships_no_training_completion",
+
+        title:
+          `${data.zero_completion_ship_count} ships with training assigned and none completed`,
+
+        description:
+          `${data.zero_completion_assignments} assigned training courses have no recorded completion.`,
+
+        count: data.zero_completion_ship_count,
+
+        severity: "high",
+
+        unit: "ships",
+      },
+
+      {
+        key: "ships_training_inactive",
+
+        title:
+          `${data.inactive_ship_count} ships with no recorded training activity for over 45 days`,
+
+        description:
+          "Based on the latest recorded training enrollment or completion date.",
+
+        count: data.inactive_ship_count,
+
+        severity: "high",
+
+        unit: "ships",
+      },
+
+      {
+        key: "ready_seafarers_failed_assessment",
+
+        title:
+          `${data.ready_failed_assessment_count} of ${data.fully_ready_count} fully ready seafarers have unresolved assessment failures`,
+
+        description:
+          "Based on the latest evaluated attempt for each assessment.",
+
+        count:
+          data.ready_failed_assessment_count,
+
+        severity: "critical",
+
+        unit: "seafarers",
+      },
+
+      {
+        key: "assessments_without_reviewer",
+
+        title:
+          `${data.unreviewed_assessment_count} assessment results without a recorded reviewer`,
+
+        description:
+          "Evaluated assessment results where no reviewer is recorded. This does not establish that a formal officer sign-off is missing.",
+
+        count:
+          data.unreviewed_assessment_count,
+
+        severity: "high",
+
+        unit: "assessment_results",
+      },
+
+    ];
+
+    const activeAlerts = alerts.filter(
+      (alert) => Number(alert.count) > 0
+    );
+
+    return res.status(200).json({
+      success: true,
+
+      data: {
+        scope: {
+          role_id: roleId,
+          company_id: companyId,
+          all_companies: roleId === 1,
+        },
+
+        total_alerts: activeAlerts.length,
+
+        alerts: activeAlerts,
+
+        generated_at: new Date().toISOString(),
+      },
+    });
+
+  } catch (error) {
+    return sendOperationalDashboardError(
+      res,
+      error,
+      "getGeneralAlerts"
+    );
+  }
+}
+
+// ============================================================
+// GET LATEST TRAINING
+// GET /api/dashboard/latest-training
+// ============================================================
+
+export async function getLatestDashboardTraining(
+  req,
+  res
+) {
+  try {
+    const { roleId, companyId } =
+      getOperationalDashboardScope(req);
+
+    const query = `
+      ${OPERATIONAL_DASHBOARD_CTE}
+
+      SELECT
+
+        (
+          SELECT COUNT(*)::int
+
+          FROM scoped_courses
+
+        ) AS total_courses,
+
+        COALESCE(
+
+          (
+
+            SELECT jsonb_agg(
+
+              to_jsonb(latest)
+
+              ORDER BY
+
+                latest.created_at DESC NULLS LAST,
+
+                latest.id DESC
+
+            )
+
+            FROM (
+
+              SELECT
+
+                c.id,
+                c.title,
+                c.department,
+                c.status,
+                c.company_id,
+                c.ship_id,
+                c.created_at,
+
+                COUNT(cc.id)::int
+                  AS contents_count
+
+              FROM scoped_courses c
+
+              LEFT JOIN course_contents cc
+
+                ON cc.course_id = c.id
+
+              GROUP BY
+
+                c.id,
+                c.title,
+                c.department,
+                c.status,
+                c.company_id,
+                c.ship_id,
+                c.created_at
+
+              ORDER BY
+
+                c.created_at DESC NULLS LAST,
+
+                c.id DESC
+
+              LIMIT 5
+
+            ) latest
+
+          ),
+
+          '[]'::jsonb
+
+        ) AS courses
+
+    `;
+
+    const result = await db.query(query, [
+      companyId,
+    ]);
+
+    return res.status(200).json({
+      success: true,
+
+      data: {
+        scope: {
+          role_id: roleId,
+          company_id: companyId,
+          all_companies: roleId === 1,
+        },
+
+        total_courses:
+          result.rows[0].total_courses,
+
+        latest_courses:
+          result.rows[0].courses,
+      },
+    });
+
+  } catch (error) {
+    return sendOperationalDashboardError(
+      res,
+      error,
+      "getLatestDashboardTraining"
+    );
+  }
+}
+
+
+// ============================================================
+// GET FLEET IN NUMBERS
+// GET /api/dashboard/fleet-in-numbers
+// ============================================================
+
+export async function getFleetInNumbers(req, res) {
+  try {
+    const { roleId, companyId } =
+      getOperationalDashboardScope(req);
+
+    // All column names below are generated from
+    // the fixed server-side competency list.
+
+    const competencyQueries =
+      DASHBOARD_COMPETENCY_DOMAINS.map(
+        (domain, index) => `
+
+          SELECT
+
+            ${index + 1} AS display_order,
+
+            '${domain.key}' AS key,
+
+            '${domain.label}' AS domain,
+
+            COALESCE(
+
+              ROUND(
+
+                AVG(
+
+                  m.${domain.key}_total_completed::numeric
+
+                  /
+
+                  NULLIF(
+
+                    m.${domain.key}_total_assigned,
+
+                    0
+
+                  )
+
+                ) * 100,
+
+                1
+
+              ),
+
+              0
+
+            )::float8 AS score
+
+          FROM user_competency_matrix m
+
+          INNER JOIN scoped_crew u
+
+            ON u.user_id = m.user_id
+
+        `
+      ).join("\nUNION ALL\n");
+
+    const query = `
+
+      ${OPERATIONAL_DASHBOARD_CTE},
+
+      readiness_summary AS (
+
+        SELECT
+
+          COUNT(*)::int
+            AS total_seafarers,
+
+          COUNT(*) FILTER (
+
+            WHERE readiness_status = 'ready'
+
+          )::int AS fully_ready,
+
+          COUNT(*) FILTER (
+
+            WHERE readiness_status =
+              'conditionally_ready'
+
+          )::int AS conditionally_ready,
+
+          COUNT(*) FILTER (
+
+            WHERE readiness_status =
+              'not_ready'
+
+          )::int AS not_ready,
+
+          COUNT(*) FILTER (
+
+            WHERE readiness_score IS NOT NULL
+
+          )::int AS assessed_seafarers,
+
+          COALESCE(
+
+            ROUND(
+
+              COUNT(*) FILTER (
+                WHERE readiness_status = 'ready'
+              )::numeric
+
+              /
+
+              NULLIF(COUNT(*), 0)
+
+              * 100,
+
+              2
+
+            ),
+
+            0
+
+          )::float8 AS fully_ready_percentage
+
+        FROM classified_readiness
+
+      ),
+
+      training_summary AS (
+
+        SELECT
+
+          COUNT(*)::int
+            AS total_assigned,
+
+          COUNT(*) FILTER (
+
+            WHERE is_completed = TRUE
+
+          )::int AS total_completed,
+
+          COALESCE(
+
+            ROUND(
+
+              COUNT(*) FILTER (
+                WHERE is_completed = TRUE
+              )::numeric
+
+              /
+
+              NULLIF(COUNT(*), 0)
+
+              * 100,
+
+              2
+
+            ),
+
+            0
+
+          )::float8
+            AS completion_percentage
+
+        FROM training_facts
+
+      ),
+
+      recent_learning_users AS (
+
+        SELECT DISTINCT user_id
+
+        FROM training_facts
+
+        WHERE is_completed = TRUE
+
+          AND completed_at >=
+
+            NOW() - INTERVAL '30 days'
+
+        UNION
+
+        SELECT DISTINCT user_id
+
+        FROM assessment_facts
+
+        WHERE status IN (
+          'submitted',
+          'evaluated'
+        )
+
+          AND submitted_at >=
+
+            NOW() - INTERVAL '30 days'
+
+      ),
+
+      learning_summary AS (
+
+        SELECT
+
+          (
+            SELECT COUNT(*)::int
+
+            FROM recent_learning_users
+
+          ) AS active_learners,
+
+          (
+            SELECT COUNT(*)::int
+
+            FROM scoped_crew
+
+          ) AS total_seafarers,
+
+          (
+            SELECT COUNT(*)::int
+
+            FROM scoped_courses
+
+          ) AS total_courses,
+
+          (
+            SELECT COUNT(*)::int
+
+            FROM scoped_assessments
+
+          ) AS total_assessments,
+
+          COALESCE(
+
+            ROUND(
+
+              (
+                SELECT COUNT(*)
+
+                FROM recent_learning_users
+
+              )::numeric
+
+              /
+
+              NULLIF(
+
+                (
+                  SELECT COUNT(*)
+
+                  FROM scoped_crew
+
+                ),
+
+                0
+
+              )
+
+              * 100,
+
+              2
+
+            ),
+
+            0
+
+          )::float8 AS active_percentage
+
+      ),
+
+      competency_gaps AS (
+
+        ${competencyQueries}
+
+      ),
+
+      vessel_readiness_summary AS (
+
+        SELECT
+
+          s.ship_id,
+          s.ship_name,
+          s.company_id,
+          s.company_name,
+
+          COUNT(u.user_id)::int
+            AS total_crew,
+
+          COUNT(u.user_id) FILTER (
+
+            WHERE u.readiness_score
+              IS NOT NULL
+
+          )::int AS assessed_crew,
+
+          COALESCE(
+
+            ROUND(
+
+              AVG(
+                u.readiness_score
+              )::numeric,
+
+              1
+
+            ),
+
+            0
+
+          )::float8 AS readiness_percentage
+
+        FROM scoped_ships s
+
+        LEFT JOIN classified_readiness u
+
+          ON u.ship_id = s.ship_id
+
+          AND u.company_id
+
+            IS NOT DISTINCT FROM s.company_id
+
+        GROUP BY
+
+          s.ship_id,
+          s.ship_name,
+          s.company_id,
+          s.company_name
+
+      ),
+
+      top_ready_vessels AS (
+
+        SELECT *
+
+        FROM vessel_readiness_summary
+
+        ORDER BY
+
+          readiness_percentage DESC,
+
+          assessed_crew DESC,
+
+          ship_name ASC,
+
+          ship_id ASC
+
+        LIMIT 6
+
+      )
+
+      SELECT
+
+        jsonb_build_object(
+
+          'fully_ready_seafarers',
+
+          (
+
+            SELECT to_jsonb(r)
+
+            FROM readiness_summary r
+
+          ),
+
+          'training_completion',
+
+          (
+
+            SELECT to_jsonb(t)
+
+            FROM training_summary t
+
+          ),
+
+          'active_learners',
+
+          (
+
+            SELECT to_jsonb(l)
+
+            FROM learning_summary l
+
+          )
+
+        ) AS kpis,
+
+        COALESCE(
+
+          (
+
+            SELECT jsonb_agg(
+
+              to_jsonb(s)
+
+              ORDER BY
+
+                s.completion_percentage DESC,
+
+                s.ship_name ASC,
+
+                s.ship_id ASC
+
+            )
+
+            FROM ship_training_summary s
+
+          ),
+
+          '[]'::jsonb
+
+        ) AS training_completion_by_ship,
+
+        COALESCE(
+
+          (
+
+            SELECT jsonb_agg(
+
+              jsonb_build_object(
+
+                'key', g.key,
+
+                'domain', g.domain,
+
+                'score', g.score,
+
+                'status',
+
+                CASE
+
+                  WHEN g.score >= 80
+                    THEN 'green'
+
+                  WHEN g.score >= 50
+                    THEN 'amber'
+
+                  ELSE 'red'
+
+                END
+
+              )
+
+              ORDER BY g.display_order
+
+            )
+
+            FROM competency_gaps g
+
+          ),
+
+          '[]'::jsonb
+
+        ) AS competency_gaps,
+
+        COALESCE(
+
+          (
+
+            SELECT jsonb_agg(
+
+              to_jsonb(v)
+
+              ORDER BY
+
+                v.readiness_percentage DESC,
+
+                v.assessed_crew DESC,
+
+                v.ship_name ASC,
+
+                v.ship_id ASC
+
+            )
+
+            FROM top_ready_vessels v
+
+          ),
+
+          '[]'::jsonb
+
+        ) AS most_ready_vessels
+
+    `;
+
+    const result = await db.query(query, [
+      companyId,
+    ]);
+
+    const row = result.rows[0];
+
+    return res.status(200).json({
+      success: true,
+
+      data: {
+
+        scope: {
+          role_id: roleId,
+          company_id: companyId,
+          all_companies: roleId === 1,
+        },
+
+        kpis: row.kpis,
+
+        training_completion_by_ship:
+          row.training_completion_by_ship,
+
+        competency_gaps:
+          row.competency_gaps,
+
+        most_ready_vessels:
+          row.most_ready_vessels,
+
+        calculation_basis: {
+          population:
+            "All registered crew and Masters",
+
+          exclude_test_data: false,
+
+          training_completion:
+            "Regular assigned training only",
+
+          readiness:
+            "Existing competency matrix readiness score and certificate hard stops",
+
+          active_learners:
+            "Recorded training completions or assessment submissions in the last 30 days",
+
+          historical_ship_attribution:
+            "Current recorded user ship association",
+        },
+
+        generated_at: new Date().toISOString(),
+      },
+    });
+
+  } catch (error) {
+    return sendOperationalDashboardError(
+      res,
+      error,
+      "getFleetInNumbers"
+    );
+  }
+}

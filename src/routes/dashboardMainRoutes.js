@@ -6,7 +6,10 @@ import {
   getRecentUsers,
   getAllUsers,
   getNewUsersLast7Days,
-  getUsersWithRecentActivity
+  getUsersWithRecentActivity,
+  getGeneralAlerts,
+  getLatestDashboardTraining,
+  getFleetInNumbers,
 } from "../controller/dashboardMainController.js";
 
 const router = express.Router();
@@ -39,5 +42,31 @@ router.get(
   requireAuth,
   allowRoles(1, 2),
   getUsersWithRecentActivity
+);
+// General alerts
+
+router.get(
+  "/general-alerts",
+  requireAuth,
+  allowRoles(1, 2),
+  getGeneralAlerts
+);
+
+// Latest five regular training courses
+
+router.get(
+  "/latest-training",
+  requireAuth,
+  allowRoles(1, 2),
+  getLatestDashboardTraining
+);
+
+// Fleet KPIs and readiness analytics
+
+router.get(
+  "/fleet-in-numbers",
+  requireAuth,
+  allowRoles(1, 2),
+  getFleetInNumbers
 );
 export default router;
