@@ -2960,3 +2960,143 @@ export const getCriticalIncidents = async (req, res) => {
         });
     }
 };
+
+
+// ============================================================
+// DASHBOARD - SUBSCRIPTION REQUESTS
+// SUPER ADMIN ONLY
+// ============================================================
+
+export const getDashboardSubscriptionRequests = async (req, res) => {
+    try {
+        if (Number(req.user?.role_id) !== 1) {
+            return res.status(403).json({
+                success: false,
+                message: "Access denied",
+            });
+        }
+
+        const [requestsResult, subscriptionsResult] =
+            await Promise.all([
+                db.query(`
+                    SELECT
+                        sr.request_id,
+                        sr.company_id,
+                        c.company_name,
+                        sr.requested_at,
+                        sr.status,
+
+                        GREATEST(
+                            CURRENT_DATE -
+                            sr.requested_at::date,
+                            0
+                        )::int AS waiting_days
+
+                    FROM subscription_requests sr
+
+                    LEFT JOIN company c
+                        ON c.company_id = sr.company_id
+
+                    WHERE sr.status = 'pending'
+
+                    ORDER BY sr.requested_at DESC
+                `),
+
+                db.query(`
+                    WITH subscription_status AS (
+                        SELECT
+                            cs.subscription_id,
+                            cs.company_id,
+                            c.company_name,
+                            cs.start_date,
+                            cs.end_date,
+                            cs.updated_at,
+
+                            CASE
+                                WHEN cs.end_date < CURRENT_DATE
+                                    THEN 'expired'
+
+                                WHEN cs.status::text = 'expired'
+                                    THEN 'expired'
+
+                                WHEN cs.status::text = 'paused'
+                                    THEN 'paused'
+
+                                WHEN cs.start_date > CURRENT_DATE
+                                    THEN 'not_started'
+
+                                WHEN cs.status::text = 'active'
+                                    THEN 'active'
+
+                                ELSE cs.status::text
+                            END AS status
+
+                        FROM company_subscriptions cs
+
+                        LEFT JOIN company c
+                            ON c.company_id = cs.company_id
+                    ),
+
+                    ranked_subscriptions AS (
+                        SELECT
+                            *,
+
+                            ROW_NUMBER() OVER (
+                                PARTITION BY status
+
+                                ORDER BY
+                                    updated_at DESC NULLS LAST,
+                                    end_date DESC,
+                                    subscription_id
+                            ) AS row_number
+
+                        FROM subscription_status
+
+                        WHERE status IN (
+                            'active',
+                            'expired'
+                        )
+                    )
+
+                    SELECT
+                        subscription_id,
+                        company_id,
+                        company_name,
+                        start_date,
+                        end_date,
+                        status
+
+                    FROM ranked_subscriptions
+
+                    WHERE row_number = 1
+
+                    ORDER BY
+                        CASE
+                            WHEN status = 'active' THEN 1
+                            ELSE 2
+                        END
+                `),
+            ]);
+
+        return res.status(200).json({
+            success: true,
+
+            data: {
+                pending_count: requestsResult.rows.length,
+                pending_requests: requestsResult.rows,
+                recent_subscriptions: subscriptionsResult.rows,
+            },
+        });
+
+    } catch (error) {
+        console.error(
+            "Get dashboard subscription requests error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to load subscription requests.",
+        });
+    }
+};

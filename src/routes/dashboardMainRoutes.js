@@ -12,6 +12,7 @@ import {
     getFleetInNumbers,
     getDashboardKPIs,
     getCriticalIncidents,
+    getDashboardSubscriptionRequests,
 } from "../controller/dashboardMainController.js";
 
 const router = express.Router();
@@ -107,4 +108,14 @@ router.get(
     getFleetInNumbers
 );
 
+// ============================================================
+// SUBSCRIPTION REQUESTS - SUPER ADMIN ONLY
+// ============================================================
+
+router.get(
+    "/subscription-requests",
+    requireAuth,
+    allowRoles(1),
+    getDashboardSubscriptionRequests
+);
 export default router;
