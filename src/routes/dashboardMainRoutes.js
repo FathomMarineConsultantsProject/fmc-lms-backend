@@ -69,4 +69,22 @@ router.get(
   allowRoles(1, 2),
   getFleetInNumbers
 );
+
+router.get(
+    "/latest-training",
+    requireAuth,
+    allowRoles(1, 2),
+    getLatestDashboardTraining
+);
+
+// ============================================================
+// FLEET IN NUMBERS
+// ============================================================
+
+router.get(
+    "/fleet-in-numbers",
+    requireAuth,
+    allowRoles(1, 2),
+    getFleetInNumbers
+);
 export default router;

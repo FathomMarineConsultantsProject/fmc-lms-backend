@@ -1,5 +1,521 @@
 import { db } from "../db.js";
+// ============================================================
+// OPERATIONAL DASHBOARD - ACCESS SCOPE
+// ============================================================
 
+function getOperationalDashboardScope(req) {
+    const roleId = Number(req.user?.role_id);
+
+    if (![1, 2].includes(roleId)) {
+        const error = new Error("Access denied.");
+        error.statusCode = 403;
+        throw error;
+    }
+
+    // Super Admin: all companies
+
+    if (roleId === 1) {
+        return {
+            roleId,
+            companyId: null,
+        };
+    }
+
+    // Company Admin: own company only
+
+    const companyId = String(
+        req.user?.company_id ?? ""
+    ).trim();
+
+    const uuidPattern =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    if (!companyId || !uuidPattern.test(companyId)) {
+        const error = new Error(
+            "No valid company assigned to this user."
+        );
+
+        error.statusCode = 403;
+
+        throw error;
+    }
+
+    return {
+        roleId,
+        companyId,
+    };
+}
+
+// ============================================================
+// OPERATIONAL DASHBOARD - ERROR HANDLER
+// ============================================================
+
+function sendOperationalDashboardError(
+    res,
+    error,
+    functionName
+) {
+    console.error(
+        `[Dashboard] ${functionName}:`,
+        error
+    );
+
+    const statusCode =
+        error.statusCode === 403
+            ? 403
+            : error.statusCode === 400
+                ? 400
+                : 500;
+
+    return res.status(statusCode).json({
+        success: false,
+
+        message:
+            statusCode === 500
+                ? "Failed to fetch dashboard information."
+                : error.message,
+    });
+}
+
+// ============================================================
+// EXISTING COMPETENCY MATRIX DOMAINS
+// ============================================================
+
+const DASHBOARD_COMPETENCY_DOMAINS = [
+    {
+        key: "navigation",
+        label: "Navigation",
+    },
+    {
+        key: "deck",
+        label: "Deck",
+    },
+    {
+        key: "engine",
+        label: "Engine",
+    },
+    {
+        key: "galley",
+        label: "Galley",
+    },
+    {
+        key: "shore",
+        label: "Shore",
+    },
+    {
+        key: "safety",
+        label: "Safety",
+    },
+    {
+        key: "environment",
+        label: "Environment",
+    },
+    {
+        key: "human",
+        label: "Human Resources",
+    },
+    {
+        key: "cyber_security",
+        label: "Cyber Security",
+    },
+    {
+        key: "general_induction",
+        label: "General Induction",
+    },
+    {
+        key: "catering_galley",
+        label: "Catering",
+    },
+    {
+        key: "cargo",
+        label: "Cargo",
+    },
+];
+
+// ============================================================
+// OPERATIONAL DASHBOARD - SHARED SQL
+// ============================================================
+
+const OPERATIONAL_DASHBOARD_CTE = `
+
+    WITH
+
+    -- ========================================================
+    -- COMPANIES
+    -- ========================================================
+
+    scoped_companies AS (
+        SELECT
+            c.company_id,
+            c.company_name,
+            c.is_active
+
+        FROM public.company c
+
+        WHERE (
+            $1::uuid IS NULL
+            OR c.company_id = $1::uuid
+        )
+    ),
+
+    -- ========================================================
+    -- SHIPS
+    -- ========================================================
+
+    scoped_ships AS (
+        SELECT
+            s.ship_id,
+            s.ship_name,
+            s.company_id,
+            c.company_name
+
+        FROM public.ships s
+
+        INNER JOIN scoped_companies c
+            ON c.company_id = s.company_id
+    ),
+
+    -- ========================================================
+    -- REGISTERED CREW AND MASTERS
+    -- ========================================================
+
+    scoped_crew AS (
+        SELECT
+            u.user_id,
+            u.full_name,
+            u.seafarer_id,
+            u.rank,
+            u.role_id,
+            u.status,
+            u.company_id,
+            u.ship_id,
+            u.embarkation_date,
+            u.disembarkation_date,
+
+            c.company_name,
+            s.ship_name
+
+        FROM public.users u
+
+        INNER JOIN scoped_companies c
+            ON c.company_id = u.company_id
+
+        LEFT JOIN scoped_ships s
+            ON s.ship_id = u.ship_id
+            AND s.company_id = u.company_id
+
+        WHERE (
+            u.role_id = 4
+
+            OR (
+                u.role_id = 3
+
+                AND UPPER(
+                    TRIM(COALESCE(u.rank, ''))
+                ) IN (
+                    'MASTER',
+                    'MSTR',
+                    'CAPTAIN'
+                )
+            )
+        )
+    ),
+
+    -- ========================================================
+    -- REGULAR TRAINING COURSES
+    -- ========================================================
+
+    scoped_courses AS (
+        SELECT
+            c.id,
+            c.title,
+            c.department,
+            c.status,
+            c.company_id,
+            c.ship_id,
+            c.created_at,
+            c.content_mode
+
+        FROM public.courses c
+
+        WHERE c.deleted_at IS NULL
+
+            AND (
+                $1::uuid IS NULL
+                OR c.company_id = $1::uuid
+                OR c.company_id IS NULL
+            )
+
+            AND (
+                $1::uuid IS NULL
+
+                OR c.ship_id IS NULL
+
+                OR EXISTS (
+                    SELECT 1
+                    FROM scoped_ships s
+                    WHERE s.ship_id = c.ship_id
+                )
+            )
+    ),
+
+    -- ========================================================
+    -- REGULAR ASSIGNED TRAINING FACTS
+    -- ========================================================
+
+    training_facts AS (
+        SELECT
+            ce.id AS enrollment_id,
+            ce.user_id,
+            ce.course_id,
+            ce.assigned,
+            ce.status,
+            ce.completion_status,
+            ce.enrolled_at,
+            ce.completed_at,
+
+            u.company_id,
+            u.ship_id,
+
+            (
+                ce.completion_status = 'completed'
+            ) IS TRUE AS is_completed
+
+        FROM public.course_enrollments ce
+
+        INNER JOIN scoped_crew u
+            ON u.user_id = ce.user_id
+
+        INNER JOIN scoped_courses c
+            ON c.id = ce.course_id
+
+        WHERE ce.assigned IS TRUE
+
+            AND ce.status IS DISTINCT FROM 'cancelled'
+
+            AND (
+                c.company_id IS NULL
+                OR c.company_id = u.company_id
+            )
+    ),
+
+    -- ========================================================
+    -- NON-DELETED ASSESSMENTS
+    -- ========================================================
+
+    scoped_assessments AS (
+        SELECT
+            a.assessment_id,
+            a.title,
+            a.company_id
+
+        FROM public.assessments a
+
+        WHERE a.is_deleted IS NOT TRUE
+
+            AND (
+                $1::uuid IS NULL
+                OR a.company_id = $1::uuid
+                OR a.company_id IS NULL
+            )
+    ),
+
+    -- ========================================================
+    -- ASSESSMENT ATTEMPTS
+    -- ========================================================
+
+    assessment_facts AS (
+        SELECT
+            aa.attempt_id,
+            aa.user_id,
+            aa.assessment_id,
+            aa.attempt_number,
+            aa.status,
+            aa.is_passed,
+            aa.percentage,
+            aa.started_at,
+            aa.submitted_at,
+            aa.reviewed_at,
+            aa.reviewed_by,
+            aa.created_at,
+
+            u.company_id,
+            u.ship_id
+
+        FROM public.assessment_attempts aa
+
+        INNER JOIN scoped_crew u
+            ON u.user_id = aa.user_id
+
+        INNER JOIN scoped_assessments a
+            ON a.assessment_id = aa.assessment_id
+
+        WHERE (
+            a.company_id IS NULL
+            OR a.company_id = u.company_id
+        )
+    ),
+
+    -- ========================================================
+    -- LATEST EVALUATED ATTEMPT PER USER AND ASSESSMENT
+    -- ========================================================
+
+    latest_evaluated_attempts AS (
+        SELECT DISTINCT ON (
+            user_id,
+            assessment_id
+        )
+            *
+
+        FROM assessment_facts
+
+        WHERE status = 'evaluated'
+
+            AND is_passed IS NOT NULL
+
+        ORDER BY
+            user_id,
+            assessment_id,
+            attempt_number DESC NULLS LAST,
+            submitted_at DESC NULLS LAST,
+            created_at DESC NULLS LAST,
+            attempt_id DESC
+    ),
+
+    -- ========================================================
+    -- COMPETENCY MATRIX READINESS
+    -- ========================================================
+
+    crew_readiness AS (
+        SELECT
+            u.*,
+
+            m.readiness_score::float8
+                AS readiness_score,
+
+            EXISTS (
+                SELECT 1
+
+                FROM public.certificates cert
+
+                WHERE cert.user_id = u.user_id
+
+                    AND (
+                        cert.company_id IS NULL
+                        OR cert.company_id = u.company_id
+                    )
+
+                    AND (
+                        cert.expiry_date < CURRENT_DATE
+
+                        OR LOWER(
+                            TRIM(
+                                COALESCE(cert.status::text, '')
+                            )
+                        ) IN (
+                            'expired',
+                            'failed'
+                        )
+                    )
+            ) AS has_hard_stop
+
+        FROM scoped_crew u
+
+        LEFT JOIN public.user_competency_matrix m
+            ON m.user_id = u.user_id
+    ),
+
+    -- ========================================================
+    -- READINESS CLASSIFICATION
+    -- ========================================================
+
+    classified_readiness AS (
+        SELECT
+            r.*,
+
+            CASE
+
+                WHEN r.has_hard_stop
+                    THEN 'not_ready'
+
+                WHEN COALESCE(r.readiness_score, 0) >= 80
+                    THEN 'ready'
+
+                WHEN COALESCE(r.readiness_score, 0) >= 50
+                    THEN 'conditionally_ready'
+
+                ELSE 'not_ready'
+
+            END AS readiness_status
+
+        FROM crew_readiness r
+    ),
+
+    -- ========================================================
+    -- TRAINING SUMMARY BY SHIP
+    -- ========================================================
+
+    ship_training_summary AS (
+        SELECT
+            s.ship_id,
+            s.ship_name,
+            s.company_id,
+            s.company_name,
+
+            COUNT(t.enrollment_id)::int
+                AS training_assigned,
+
+            COUNT(t.enrollment_id) FILTER (
+                WHERE t.is_completed = TRUE
+            )::int AS training_completed,
+
+            COUNT(DISTINCT t.user_id)::int
+                AS assigned_learners,
+
+            COALESCE(
+                ROUND(
+                    COUNT(t.enrollment_id) FILTER (
+                        WHERE t.is_completed = TRUE
+                    )::numeric
+
+                    /
+
+                    NULLIF(
+                        COUNT(t.enrollment_id),
+                        0
+                    )
+
+                    * 100,
+
+                    2
+                ),
+
+                0
+            )::float8 AS completion_percentage,
+
+            MAX(
+                GREATEST(
+                    t.enrolled_at,
+                    t.completed_at
+                )
+            ) AS last_training_activity_at
+
+        FROM scoped_ships s
+
+        LEFT JOIN training_facts t
+
+            ON t.ship_id = s.ship_id
+
+            AND t.company_id = s.company_id
+
+        GROUP BY
+            s.ship_id,
+            s.ship_name,
+            s.company_id,
+            s.company_name
+    )
+
+`;
 // Assumed table names and columns:
 // ships(ship_id, ship_name)
 // companies(company_id, company_name)
@@ -29,7 +545,72 @@ const USER_COLUMNS = `
     u.updated_at AS last_updated
   ${USER_FROM}
 `;
+// ============================================================
+// OPERATIONAL DASHBOARD - OPEN INCIDENTS
+// ============================================================
 
+const DASHBOARD_OPEN_INCIDENTS_CTE = `
+
+    dashboard_open_incidents AS (
+        SELECT
+            ir.incident_id,
+            ir.title,
+            ir.severity,
+            ir.status,
+            ir.occurred_at,
+            ir.created_at,
+            ir.company_id,
+            ir.ship_id,
+
+            c.company_name,
+            s.ship_name,
+
+            (
+                COALESCE(
+                    ir.training_requested,
+                    FALSE
+                )
+
+                OR EXISTS (
+                    SELECT 1
+
+                    FROM public.incident_training_requests itr
+
+                    WHERE itr.incident_id = ir.incident_id
+                )
+
+            ) AS has_training_request
+
+        FROM public.incident_reports ir
+
+        LEFT JOIN public.company c
+            ON c.company_id = ir.company_id
+
+        LEFT JOIN public.ships s
+            ON s.ship_id = ir.ship_id
+
+        WHERE ir.is_deleted IS NOT TRUE
+
+            AND (
+                $1::uuid IS NULL
+                OR ir.company_id = $1::uuid
+            )
+
+            AND ir.closed_at IS NULL
+
+            AND LOWER(
+                TRIM(
+                    COALESCE(ir.status::text, '')
+                )
+            ) NOT IN (
+                'closed',
+                'resolved',
+                'cancelled',
+                'canceled'
+            )
+    )
+
+`;
 // GET /api/dashboard/users/recent
 // Returns users grouped by registration date for the last 7 calendar days.
 
@@ -1472,4 +2053,294 @@ export async function getFleetInNumbers(req, res) {
       "getFleetInNumbers"
     );
   }
+}
+
+
+// ============================================================
+// GET TOP FOUR DASHBOARD KPIs
+// GET /api/dashboard/kpis
+// ============================================================
+
+export async function getDashboardKPIs(req, res) {
+    try {
+        const { roleId, companyId } =
+            getOperationalDashboardScope(req);
+
+        const query = `
+
+            ${OPERATIONAL_DASHBOARD_CTE},
+
+            ${DASHBOARD_OPEN_INCIDENTS_CTE},
+
+            -- ================================================
+            -- KPI 1 - OPEN INCIDENTS
+            -- ================================================
+
+            incident_summary AS (
+                SELECT
+                    COUNT(*)::int
+                        AS open_incidents,
+
+                    COUNT(*) FILTER (
+                        WHERE has_training_request = FALSE
+                    )::int
+                        AS incidents_without_training
+
+                FROM dashboard_open_incidents
+            ),
+
+            -- ================================================
+            -- KPI 2 - TRAINING PENDING
+            -- ================================================
+
+            training_summary AS (
+                SELECT
+
+                    COUNT(DISTINCT user_id) FILTER (
+                        WHERE is_completed = FALSE
+                    )::int
+                        AS training_pending,
+
+                    COUNT(DISTINCT user_id)::int
+                        AS learners_with_assigned_training
+
+                FROM training_facts
+            ),
+
+            -- ================================================
+            -- KPI 3 - ACTIVE MODULES
+            -- ================================================
+
+            module_summary AS (
+                SELECT
+
+                    COUNT(*) FILTER (
+                        WHERE LOWER(
+                            TRIM(
+                                COALESCE(status::text, '')
+                            )
+                        ) IN (
+                            'active',
+                            'published'
+                        )
+                    )::int
+                        AS active_modules,
+
+                    COUNT(*) FILTER (
+                        WHERE LOWER(
+                            TRIM(
+                                COALESCE(status::text, '')
+                            )
+                        ) = 'draft'
+                    )::int
+                        AS draft_modules
+
+                FROM scoped_courses
+            ),
+
+            -- ================================================
+            -- KPI 4 - FLEET READINESS INFORMATION
+            -- ================================================
+
+            readiness_summary AS (
+                SELECT
+
+                    COUNT(*) FILTER (
+                        WHERE readiness_status = 'ready'
+                    )::int
+                        AS fully_ready_seafarers
+
+                FROM classified_readiness
+            )
+
+            -- ================================================
+            -- FINAL RESPONSE
+            -- ================================================
+
+            SELECT
+                i.open_incidents,
+                i.incidents_without_training,
+
+                t.training_pending,
+                t.learners_with_assigned_training,
+
+                m.active_modules,
+                m.draft_modules,
+
+                r.fully_ready_seafarers,
+
+                NULL::float8 AS fleet_compliance
+
+            FROM incident_summary i
+
+            CROSS JOIN training_summary t
+
+            CROSS JOIN module_summary m
+
+            CROSS JOIN readiness_summary r
+
+        `;
+
+        const result = await db.query(query, [
+            companyId,
+        ]);
+
+        const row = result.rows[0];
+
+        return res.status(200).json({
+            success: true,
+
+            data: {
+                open_incidents:
+                    row.open_incidents,
+
+                incidents_without_training:
+                    row.incidents_without_training,
+
+                training_pending:
+                    row.training_pending,
+
+                learners_with_assigned_training:
+                    row.learners_with_assigned_training,
+
+                active_modules:
+                    row.active_modules,
+
+                draft_modules:
+                    row.draft_modules,
+
+                fleet_compliance:
+                    row.fleet_compliance,
+
+                fully_ready_seafarers:
+                    row.fully_ready_seafarers,
+            },
+        });
+
+    } catch (error) {
+        return sendOperationalDashboardError(
+            res,
+            error,
+            "getDashboardKPIs"
+        );
+    }
+}
+
+// ============================================================
+// GET CRITICAL INCIDENTS WITHOUT TRAINING REQUESTS
+// GET /api/dashboard/critical-incidents
+// ============================================================
+
+export async function getCriticalIncidents(req, res) {
+    try {
+        const { roleId, companyId } =
+            getOperationalDashboardScope(req);
+
+        const query = `
+
+            WITH
+
+            ${DASHBOARD_OPEN_INCIDENTS_CTE},
+
+            -- ================================================
+            -- CRITICAL INCIDENTS WITHOUT TRAINING
+            -- ================================================
+
+            critical_incidents AS (
+                SELECT
+                    incident_id,
+                    title,
+                    severity,
+                    status,
+                    occurred_at,
+                    created_at,
+                    company_id,
+                    company_name,
+                    ship_id,
+                    ship_name
+
+                FROM dashboard_open_incidents
+
+                WHERE LOWER(
+                    TRIM(
+                        COALESCE(severity::text, '')
+                    )
+                ) = 'critical'
+
+                AND has_training_request = FALSE
+            )
+
+            -- ================================================
+            -- FINAL RESPONSE
+            -- ================================================
+
+            SELECT
+
+                COUNT(*)::int AS total_count,
+
+                MIN(
+                    COALESCE(
+                        occurred_at,
+                        created_at
+                    )
+                ) AS oldest_incident_at,
+
+                COALESCE(
+                    jsonb_agg(
+
+                        to_jsonb(ci)
+
+                        ORDER BY
+
+                            COALESCE(
+                                ci.occurred_at,
+                                ci.created_at
+                            ) DESC NULLS LAST,
+
+                            ci.incident_id
+
+                    ),
+
+                    '[]'::jsonb
+
+                ) AS incidents
+
+            FROM critical_incidents ci
+
+        `;
+
+        const result = await db.query(query, [
+            companyId,
+        ]);
+
+        const row = result.rows[0];
+
+        return res.status(200).json({
+            success: true,
+
+            data: {
+                scope: {
+                    role_id: roleId,
+                    company_id: companyId,
+                    all_companies: roleId === 1,
+                },
+
+                total_count:
+                    row.total_count,
+
+                oldest_incident_at:
+                    row.oldest_incident_at,
+
+                incidents:
+                    row.incidents,
+            },
+        });
+
+    } catch (error) {
+        return sendOperationalDashboardError(
+            res,
+            error,
+            "getCriticalIncidents"
+        );
+    }
 }
