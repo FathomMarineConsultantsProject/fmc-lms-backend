@@ -2542,3 +2542,637 @@ export const getIncidentTrainingPrefill = async (req, res) => {
         });
     }
 };
+
+
+// ============================================================
+// REQUEST TRAINING FOR MULTIPLE CRITICAL INCIDENTS
+// ============================================================
+
+export const requestBulkIncidentTraining = async (req, res) => {
+    // ========================================================
+    // AUTHENTICATED USER
+    // ========================================================
+
+    const user = req.user;
+
+    const roleId = Number(user?.role_id);
+    const requestedBy = Number(user?.user_id);
+
+    const { incident_ids } = req.body ?? {};
+
+    // Training formats are fixed for bulk dashboard requests.
+
+    const trainingFormats = [
+        "3D",
+        "Immersive",
+    ];
+
+    // ========================================================
+    // AUTHENTICATION VALIDATION
+    // ========================================================
+
+    if (
+        !Number.isInteger(requestedBy) ||
+        requestedBy <= 0
+    ) {
+        return res.status(401).json({
+            success: false,
+            message: "Unable to identify the authenticated user.",
+        });
+    }
+
+    // ========================================================
+    // ROLE VALIDATION
+    // ========================================================
+
+    if (
+        ![
+            ROLE_SUPERADMIN,
+            ROLE_ADMIN,
+        ].includes(roleId)
+    ) {
+        return res.status(403).json({
+            success: false,
+            message:
+                "Only Super Admin and Company Admin can request bulk incident training.",
+        });
+    }
+
+    // ========================================================
+    // VALIDATE INCIDENT IDS
+    // ========================================================
+
+    if (
+        !Array.isArray(incident_ids) ||
+        incident_ids.length === 0
+    ) {
+        return res.status(400).json({
+            success: false,
+            message:
+                "incident_ids must be a non-empty array.",
+        });
+    }
+
+    const invalidIncidentIds = incident_ids.some(
+        (incidentId) =>
+            typeof incidentId !== "string" ||
+            !isUuid(incidentId.trim())
+    );
+
+    if (invalidIncidentIds) {
+        return res.status(400).json({
+            success: false,
+            message:
+                "Every incident ID must be a valid UUID.",
+        });
+    }
+
+    // Remove duplicate IDs from the incoming request.
+    // This does not restrict repeated individual requests.
+
+    const uniqueIncidentIds = [
+        ...new Set(
+            incident_ids.map((incidentId) =>
+                incidentId.trim().toLowerCase()
+            )
+        ),
+    ];
+
+    // ========================================================
+    // DATABASE TRANSACTION
+    // ========================================================
+
+    let client = null;
+    let transactionStarted = false;
+
+    try {
+        client = await db.connect();
+
+        await client.query(
+            "BEGIN ISOLATION LEVEL READ COMMITTED"
+        );
+
+        transactionStarted = true;
+
+        // ====================================================
+        // FETCH REQUESTER INFORMATION
+        // ====================================================
+
+        const requesterResult = await client.query(
+            `
+                SELECT
+                    user_id,
+                    full_name,
+                    username,
+                    company_id,
+                    role_id
+
+                FROM users
+
+                WHERE user_id = $1
+            `,
+            [requestedBy]
+        );
+
+        if (requesterResult.rows.length === 0) {
+            await client.query("ROLLBACK");
+
+            transactionStarted = false;
+
+            return res.status(401).json({
+                success: false,
+                message: "Authenticated user not found.",
+            });
+        }
+
+        const requester = requesterResult.rows[0];
+
+        const requesterRoleId = Number(
+            requester.role_id
+        );
+
+        // ====================================================
+        // VERIFY CURRENT DATABASE ROLE
+        // ====================================================
+
+        if (
+            ![
+                ROLE_SUPERADMIN,
+                ROLE_ADMIN,
+            ].includes(requesterRoleId) ||
+
+            requesterRoleId !== roleId
+        ) {
+            await client.query("ROLLBACK");
+
+            transactionStarted = false;
+
+            return res.status(403).json({
+                success: false,
+                message: "Access denied. Please sign in again.",
+            });
+        }
+
+        const isSuperAdmin =
+            requesterRoleId === ROLE_SUPERADMIN;
+
+        const isAdmin =
+            requesterRoleId === ROLE_ADMIN;
+
+        // Super Admin bulk requests are global.
+        // Company Admin requests use their company ID.
+
+        const companyId = isSuperAdmin
+            ? null
+            : requester.company_id;
+
+        // ====================================================
+        // VALIDATE COMPANY
+        // ====================================================
+
+        if (isAdmin && !companyId) {
+            await client.query("ROLLBACK");
+
+            transactionStarted = false;
+
+            return res.status(403).json({
+                success: false,
+                message:
+                    "No company assigned to the authenticated user.",
+            });
+        }
+
+        const requestedByName =
+            requester.full_name ||
+            requester.username ||
+            `User ${requester.user_id}`;
+
+        const requestedByUsername =
+            requester.username || null;
+
+        // ====================================================
+        // FETCH AND LOCK ELIGIBLE INCIDENTS
+        //
+        // Super Admin:
+        // All eligible incidents.
+        //
+        // Company Admin:
+        // 1. Own company incidents.
+        // 2. Incidents created by Super Admin.
+        //
+        // Only critical and open incidents are eligible.
+        // ====================================================
+
+        const incidentResult = await client.query(
+            `
+                SELECT
+                    ir.incident_id,
+                    ir.title,
+                    ir.company_id,
+                    ir.ship_id,
+                    ir.severity,
+                    ir.status
+
+                FROM incident_reports ir
+
+                WHERE ir.incident_id = ANY($1::uuid[])
+
+                    AND ir.is_deleted IS NOT TRUE
+
+                    -- =========================================
+                    -- INCIDENT ACCESS
+                    -- =========================================
+
+                    AND (
+                        $2::uuid IS NULL
+
+                        OR ir.company_id = $2::uuid
+
+                        OR EXISTS (
+                            SELECT 1
+
+                            FROM users u
+
+                            WHERE u.user_id =
+                                ir.reported_by_user_id
+
+                                AND u.role_id = $3
+                        )
+                    )
+
+                    -- =========================================
+                    -- CRITICAL INCIDENTS ONLY
+                    -- =========================================
+
+                    AND LOWER(
+                        TRIM(
+                            COALESCE(
+                                ir.severity::text,
+                                ''
+                            )
+                        )
+                    ) = 'critical'
+
+                    -- =========================================
+                    -- OPEN INCIDENTS ONLY
+                    -- =========================================
+
+                    AND ir.closed_at IS NULL
+
+                    AND LOWER(
+                        TRIM(
+                            COALESCE(
+                                ir.status::text,
+                                ''
+                            )
+                        )
+                    ) NOT IN (
+                        'closed',
+                        'resolved',
+                        'cancelled',
+                        'canceled'
+                    )
+
+                ORDER BY ir.incident_id
+
+                FOR UPDATE OF ir
+            `,
+            [
+                uniqueIncidentIds,
+                companyId,
+                ROLE_SUPERADMIN,
+            ]
+        );
+
+        const eligibleIncidents =
+            incidentResult.rows;
+
+        const eligibleIncidentIds =
+            eligibleIncidents.map(
+                (incident) => incident.incident_id
+            );
+
+        // Includes unavailable, deleted, closed,
+        // non-critical or unauthorized incidents.
+
+        const ineligibleCount =
+            uniqueIncidentIds.length -
+            eligibleIncidentIds.length;
+
+        // ====================================================
+        // NO ELIGIBLE INCIDENTS
+        // ====================================================
+
+        if (eligibleIncidentIds.length === 0) {
+            await client.query("COMMIT");
+
+            transactionStarted = false;
+
+            return res.status(200).json({
+                success: true,
+
+                message:
+                    "No eligible critical incidents were found.",
+
+                data: {
+                    total_requested:
+                        uniqueIncidentIds.length,
+
+                    eligible_incidents: 0,
+
+                    successfully_requested: 0,
+
+                    already_requested: 0,
+
+                    ineligible_incidents:
+                        ineligibleCount,
+
+                    failed: 0,
+
+                    training_formats:
+                        trainingFormats,
+
+                    requested_incidents: [],
+                },
+            });
+        }
+
+        // ====================================================
+        // CHECK EXISTING TRAINING REQUESTS
+        //
+        // Super Admin:
+        // Any existing request excludes the incident.
+        //
+        // Company Admin:
+        // Only requests made by their own company
+        // exclude the incident.
+        //
+        // This is intentionally executed after locking
+        // the eligible incident records.
+        // ====================================================
+
+        const existingRequestsResult =
+            await client.query(
+                `
+                    SELECT DISTINCT
+                        itr.incident_id
+
+                    FROM incident_training_requests itr
+
+                    WHERE itr.incident_id =
+                        ANY($1::uuid[])
+
+                        AND (
+                            $2::uuid IS NULL
+
+                            OR itr.company_id = $2::uuid
+                        )
+                `,
+                [
+                    eligibleIncidentIds,
+                    companyId,
+                ]
+            );
+
+        const alreadyRequestedIds = new Set(
+            existingRequestsResult.rows.map(
+                (request) =>
+                    String(request.incident_id)
+            )
+        );
+
+        // ====================================================
+        // FILTER OUT PREVIOUSLY REQUESTED INCIDENTS
+        // ====================================================
+
+        const pendingIncidentIds =
+            eligibleIncidentIds.filter(
+                (incidentId) =>
+                    !alreadyRequestedIds.has(
+                        String(incidentId)
+                    )
+            );
+
+        const alreadyRequestedCount =
+            eligibleIncidentIds.length -
+            pendingIncidentIds.length;
+
+        // ====================================================
+        // ALL ELIGIBLE INCIDENTS ALREADY REQUESTED
+        // ====================================================
+
+        if (pendingIncidentIds.length === 0) {
+            await client.query("COMMIT");
+
+            transactionStarted = false;
+
+            return res.status(200).json({
+                success: true,
+
+                message:
+                    "Training has already been requested for all eligible incidents.",
+
+                data: {
+                    total_requested:
+                        uniqueIncidentIds.length,
+
+                    eligible_incidents:
+                        eligibleIncidentIds.length,
+
+                    successfully_requested: 0,
+
+                    already_requested:
+                        alreadyRequestedCount,
+
+                    ineligible_incidents:
+                        ineligibleCount,
+
+                    failed: 0,
+
+                    training_formats:
+                        trainingFormats,
+
+                    requested_incidents: [],
+                },
+            });
+        }
+
+        // ====================================================
+        // INSERT BULK TRAINING REQUESTS
+        //
+        // One request record for each eligible incident.
+        //
+        // No unique database constraint is required.
+        // ====================================================
+
+        const insertResult = await client.query(
+            `
+                INSERT INTO incident_training_requests (
+                    incident_id,
+                    requested_by,
+                    requested_by_name,
+                    requested_by_username,
+                    company_id,
+                    role_id,
+                    training_formats,
+                    status,
+                    requested_at,
+                    created_at,
+                    updated_at
+                )
+
+                SELECT
+                    selected_incidents.incident_id,
+                    $2,
+                    $3,
+                    $4,
+                    $5::uuid,
+                    $6,
+                    $7::jsonb,
+                    'Pending',
+                    NOW(),
+                    NOW(),
+                    NOW()
+
+                FROM UNNEST(
+                    $1::uuid[]
+                ) AS selected_incidents(incident_id)
+
+                RETURNING
+                    id AS request_id,
+                    incident_id,
+                    requested_by,
+                    requested_by_name,
+                    company_id,
+                    role_id,
+                    training_formats,
+                    status,
+                    requested_at
+            `,
+            [
+                pendingIncidentIds,
+                requester.user_id,
+                requestedByName,
+                requestedByUsername,
+                companyId,
+                requesterRoleId,
+                JSON.stringify(trainingFormats),
+            ]
+        );
+
+        const createdRequests =
+            insertResult.rows;
+
+        const createdIncidentIds =
+            createdRequests.map(
+                (request) => request.incident_id
+            );
+
+        // ====================================================
+        // UPDATE INCIDENT SUMMARY FIELDS
+        //
+        // Retain compatibility with existing incident APIs
+        // that use training_requested.
+        //
+        // The dashboard's company-specific eligibility
+        // is determined by incident_training_requests.
+        // ====================================================
+
+        await client.query(
+            `
+                UPDATE incident_reports
+
+                SET
+                    training_requested = TRUE,
+
+                    training_requested_at = NOW(),
+
+                    updated_at = NOW()
+
+                WHERE incident_id =
+                    ANY($1::uuid[])
+            `,
+            [
+                createdIncidentIds,
+            ]
+        );
+
+        // ====================================================
+        // COMMIT TRANSACTION
+        // ====================================================
+
+        await client.query("COMMIT");
+
+        transactionStarted = false;
+
+        // ====================================================
+        // SUCCESS RESPONSE
+        // ====================================================
+
+        return res.status(201).json({
+            success: true,
+
+            message:
+                "Bulk incident training requests created successfully.",
+
+            data: {
+                total_requested:
+                    uniqueIncidentIds.length,
+
+                eligible_incidents:
+                    eligibleIncidentIds.length,
+
+                successfully_requested:
+                    createdRequests.length,
+
+                already_requested:
+                    alreadyRequestedCount,
+
+                ineligible_incidents:
+                    ineligibleCount,
+
+                failed: 0,
+
+                training_formats:
+                    trainingFormats,
+
+                requested_incidents:
+                    createdRequests,
+            },
+        });
+
+    } catch (error) {
+        // ====================================================
+        // ROLLBACK TRANSACTION
+        // ====================================================
+
+        if (client && transactionStarted) {
+            try {
+                await client.query("ROLLBACK");
+
+            } catch (rollbackError) {
+                console.error(
+                    "Bulk incident training rollback failed:",
+                    rollbackError
+                );
+            }
+        }
+
+        console.error(
+            "Error in requestBulkIncidentTraining:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+
+            message:
+                "Failed to create bulk incident training requests.",
+        });
+
+    } finally {
+        if (client) {
+            client.release();
+        }
+    }
+};

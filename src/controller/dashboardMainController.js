@@ -2816,12 +2816,20 @@ export const getCriticalIncidents = async (req, res) => {
     try {
         const roleId = Number(req.user?.role_id);
 
+        // ====================================================
+        // ROLE VALIDATION
+        // ====================================================
+
         if (![1, 2].includes(roleId)) {
             return res.status(403).json({
                 success: false,
                 message: "Access denied.",
             });
         }
+
+        // ====================================================
+        // COMPANY SCOPE
+        // ====================================================
 
         const companyId =
             roleId === 1
@@ -2834,6 +2842,10 @@ export const getCriticalIncidents = async (req, res) => {
                 message: "Company not assigned.",
             });
         }
+
+        // ====================================================
+        // FETCH CRITICAL INCIDENTS
+        // ====================================================
 
         const query = `
             WITH critical_incidents AS (
@@ -2861,14 +2873,40 @@ export const getCriticalIncidents = async (req, res) => {
 
                 WHERE ir.is_deleted IS NOT TRUE
 
+                    -- ==========================================
+                    -- INCIDENT VISIBILITY
+                    --
+                    -- Super Admin: All incidents
+                    --
+                    -- Company Admin:
+                    -- 1. Own company incidents
+                    -- 2. Global incidents created by Super Admin
+                    -- ==========================================
+
                     AND (
                         $1::uuid IS NULL
+
                         OR ir.company_id = $1::uuid
+
+                        OR EXISTS (
+                            SELECT 1
+
+                            FROM users u
+
+                            WHERE u.user_id =
+                                ir.reported_by_user_id
+
+                                AND u.role_id = 1
+                        )
                     )
+
+                    -- Critical incidents only
 
                     AND LOWER(
                         TRIM(COALESCE(ir.severity::text, ''))
                     ) = 'critical'
+
+                    -- Incident must remain open
 
                     AND ir.closed_at IS NULL
 
@@ -2881,17 +2919,30 @@ export const getCriticalIncidents = async (req, res) => {
                         'canceled'
                     )
 
-                    AND COALESCE(
-                        ir.training_requested,
-                        FALSE
-                    ) = FALSE
+                    -- ==========================================
+                    -- TRAINING REQUEST FILTER
+                    --
+                    -- Super Admin:
+                    -- Exclude if any training request exists.
+                    --
+                    -- Company Admin:
+                    -- Exclude only if their own company has
+                    -- already requested training.
+                    -- ==========================================
 
                     AND NOT EXISTS (
                         SELECT 1
 
                         FROM incident_training_requests itr
 
-                        WHERE itr.incident_id = ir.incident_id
+                        WHERE itr.incident_id =
+                            ir.incident_id
+
+                            AND (
+                                $1::uuid IS NULL
+
+                                OR itr.company_id = $1::uuid
+                            )
                     )
             )
 
@@ -2900,7 +2951,10 @@ export const getCriticalIncidents = async (req, res) => {
                 COUNT(*)::int AS total_count,
 
                 MIN(
-                    COALESCE(occurred_at, created_at)
+                    COALESCE(
+                        occurred_at,
+                        created_at
+                    )
                 ) AS oldest_incident_at,
 
                 COALESCE(
@@ -2923,11 +2977,19 @@ export const getCriticalIncidents = async (req, res) => {
             FROM critical_incidents ci
         `;
 
+        // ====================================================
+        // EXECUTE QUERY
+        // ====================================================
+
         const result = await db.query(query, [
             companyId,
         ]);
 
         const row = result.rows[0];
+
+        // ====================================================
+        // RESPONSE
+        // ====================================================
 
         return res.status(200).json({
             success: true,

@@ -10,6 +10,7 @@ import {
   getRequestedTrainings,          
   getRecentTrainingRequestCount,  
   requestIncidentTraining,
+  requestBulkIncidentTraining,
   generateDashboard,
   getIncidentTraining,
   getIncidentTrainingPrefill,
@@ -30,7 +31,14 @@ router.use(requireAuth);
 // Get all incidents that have a training requested (for dashboard notifications)
 router.get("/training-requests", getRequestedTrainings);
 
+// ============================================================
+// BULK INCIDENT TRAINING REQUEST
+// ============================================================
 
+router.post(
+    "/request-training/bulk",
+    requestBulkIncidentTraining
+);
 //  Update an incident to flag it for training creation
 router.post("/:id/request-training", requestIncidentTraining);
 
