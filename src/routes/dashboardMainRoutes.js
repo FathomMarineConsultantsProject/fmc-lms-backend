@@ -13,6 +13,9 @@ import {
     getDashboardKPIs,
     getCriticalIncidents,
     getDashboardSubscriptionRequests,
+    getDashboardAlertRules,
+    updateDashboardAlertRules,
+    getDashboardAlertRankings,
 } from "../controller/dashboardMainController.js";
 
 const router = express.Router();
@@ -118,4 +121,43 @@ router.get(
     allowRoles(1),
     getDashboardSubscriptionRequests
 );
+
+
+// ============================================================
+// GET DASHBOARD ALERT RULES
+// SUPER ADMIN AND COMPANY ADMIN
+// ============================================================
+
+router.get(
+    "/alert-rules",
+    requireAuth,
+    allowRoles(1, 2),
+    getDashboardAlertRules
+);
+
+// ============================================================
+// UPDATE DASHBOARD ALERT RULES
+// SUPER ADMIN ONLY
+// ============================================================
+
+router.patch(
+    "/alert-rules",
+    requireAuth,
+    allowRoles(1),
+    updateDashboardAlertRules
+);
+
+// ============================================================
+// GET DASHBOARD ALERT RANKINGS
+// SUPER ADMIN AND COMPANY ADMIN
+// ============================================================
+
+router.get(
+    "/alert-rankings",
+    requireAuth,
+    allowRoles(1, 2),
+    getDashboardAlertRankings
+);
+
+
 export default router;
