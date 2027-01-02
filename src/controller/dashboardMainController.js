@@ -22,6 +22,7 @@ const DASHBOARD_ALERT_SEVERITY = {
     ships_training_inactive: 40,
     ready_seafarers_failed_assessment: 48,
     assessments_without_reviewer: 28,
+    onboard_without_ship: 24,
 };
 
 // ============================================================
@@ -87,14 +88,25 @@ function dashboardNumericValue(value) {
 // ============================================================
 
 function calculateDashboardUrgency(key, days) {
+
+    // ========================================================
+    // ONBOARD SEAFARERS WITHOUT A SHIP
+    // ========================================================
+
+    if (key === "onboard_without_ship") {
+        return 12;
+    }
+
     const value = dashboardNumericValue(days);
 
     if (value === null) {
         return null;
     }
 
-    // Upcoming officer disembarkation:
-    // Fewer remaining days = higher urgency.
+    // ========================================================
+    // UPCOMING OFFICER DISEMBARKATION
+    // ========================================================
+
     if (key === "upcoming_officer_disembarkation") {
         if (value <= 7) return 30;
         if (value <= 14) return 25;
@@ -103,7 +115,10 @@ function calculateDashboardUrgency(key, days) {
         return 15;
     }
 
-    // Critical incidents receive higher baseline urgency.
+    // ========================================================
+    // CRITICAL INCIDENTS
+    // ========================================================
+
     if (key === "critical_incidents") {
         if (value >= 30) return 30;
         if (value >= 7) return 26;
@@ -111,8 +126,10 @@ function calculateDashboardUrgency(key, days) {
         return 22;
     }
 
-    // Missing assessment reviewers:
-    // Increase urgency as unresolved results age.
+    // ========================================================
+    // MISSING ASSESSMENT REVIEWERS
+    // ========================================================
+
     if (key === "assessments_without_reviewer") {
         if (value >= 90) return 30;
         if (value >= 60) return 24;
@@ -122,7 +139,10 @@ function calculateDashboardUrgency(key, days) {
         return 3;
     }
 
-    // Other outstanding or overdue operational alerts.
+    // ========================================================
+    // OTHER OUTSTANDING OR OVERDUE OPERATIONAL ALERTS
+    // ========================================================
+
     if (value >= 90) return 30;
     if (value >= 60) return 27;
     if (value >= 30) return 24;
@@ -3132,7 +3152,12 @@ export const updateDashboardAlertRules = async (req, res) => {
 // FETCH GENERAL ALERT DATA
 // ============================================================
 
+// ============================================================
+// FETCH GENERAL ALERT DATA
+// ============================================================
+
 async function fetchDashboardGeneralAlerts(scope, rules) {
+
     const { roleId, companyId } = scope;
 
     const courseDays =
@@ -3145,7 +3170,9 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         rules.ship_inactive_days;
 
     const query = `
+
         WITH scoped_crew AS (
+
             SELECT
                 u.user_id,
                 u.company_id,
@@ -3163,8 +3190,10 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
 
             AND (
                 u.role_id = 4
+
                 OR (
                     u.role_id = 3
+
                     AND UPPER(
                         TRIM(COALESCE(u.rank, ''))
                     ) IN (
@@ -3181,6 +3210,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         expired_companies AS (
+
             SELECT
                 c.company_id,
                 expired.latest_expired_at
@@ -3188,15 +3218,18 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             FROM company c
 
             INNER JOIN LATERAL (
+
                 SELECT
                     MAX(cs.end_date) AS latest_expired_at
 
                 FROM company_subscriptions cs
 
                 WHERE cs.company_id = c.company_id
+
                     AND cs.end_date < CURRENT_DATE
 
             ) expired
+
                 ON expired.latest_expired_at IS NOT NULL
 
             WHERE c.is_active IS TRUE
@@ -3207,6 +3240,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 )
 
                 AND NOT EXISTS (
+
                     SELECT 1
 
                     FROM company_subscriptions cs
@@ -3214,9 +3248,12 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                     WHERE cs.company_id = c.company_id
 
                         AND cs.start_date <= CURRENT_DATE
+
                         AND cs.end_date >= CURRENT_DATE
 
-                        AND LOWER(cs.status::text) = 'active'
+                        AND LOWER(
+                            cs.status::text
+                        ) = 'active'
                 )
         ),
 
@@ -3226,6 +3263,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         upcoming_officers AS (
+
             SELECT
                 u.user_id,
                 u.disembarkation_date
@@ -3255,7 +3293,9 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             AND u.ship_id IS NOT NULL
 
             AND u.disembarkation_date::date
+
                 BETWEEN CURRENT_DATE
+
                 AND CURRENT_DATE + $3::int
         ),
 
@@ -3264,13 +3304,13 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         training_records AS (
+
             SELECT
                 ce.id,
                 ce.user_id,
                 ce.course_id,
                 ce.enrolled_at,
                 ce.completed_at,
-
                 u.company_id,
                 u.ship_id,
 
@@ -3281,9 +3321,11 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             FROM course_enrollments ce
 
             INNER JOIN scoped_crew u
+
                 ON u.user_id = ce.user_id
 
             INNER JOIN courses c
+
                 ON c.id = ce.course_id
 
             WHERE ce.assigned IS TRUE
@@ -3299,11 +3341,17 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
 
                 AND (
                     $1::uuid IS NULL
+
                     OR c.ship_id IS NULL
+
                     OR EXISTS (
+
                         SELECT 1
+
                         FROM ships s
+
                         WHERE s.ship_id = c.ship_id
+
                             AND s.company_id = $1::uuid
                     )
                 )
@@ -3315,6 +3363,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         ship_training AS (
+
             SELECT
                 s.ship_id,
                 s.ship_name,
@@ -3330,9 +3379,11 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
 
                 (
                     COUNT(t.id) FILTER (
+
                         WHERE t.is_completed = FALSE
 
                             AND t.enrolled_at < NOW()
+
                                 - MAKE_INTERVAL(
                                     days => $2::int
                                 )
@@ -3340,12 +3391,15 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 )::int AS overdue_assignments,
 
                 MIN(t.enrolled_at) FILTER (
+
                     WHERE t.is_completed = FALSE
 
                         AND t.enrolled_at < NOW()
+
                             - MAKE_INTERVAL(
                                 days => $2::int
                             )
+
                 ) AS oldest_overdue_assignment,
 
                 MAX(
@@ -3358,7 +3412,9 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             FROM ships s
 
             LEFT JOIN training_records t
+
                 ON t.ship_id = s.ship_id
+
                 AND t.company_id = s.company_id
 
             WHERE (
@@ -3377,27 +3433,35 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         zero_completion_ships AS (
+
             SELECT *
 
             FROM ship_training
 
             WHERE training_assigned > 0
+
                 AND training_completed = 0
+
                 AND overdue_assignments > 0
         ),
 
         overdue_affected_crew AS (
-            SELECT DISTINCT t.user_id
+
+            SELECT DISTINCT
+                t.user_id
 
             FROM training_records t
 
             INNER JOIN zero_completion_ships s
+
                 ON s.ship_id = t.ship_id
+
                 AND s.company_id = t.company_id
 
             WHERE t.is_completed = FALSE
 
                 AND t.enrolled_at < NOW()
+
                     - MAKE_INTERVAL(
                         days => $2::int
                     )
@@ -3409,6 +3473,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         inactive_ships AS (
+
             SELECT *
 
             FROM ship_training
@@ -3416,18 +3481,23 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             WHERE last_training_activity_at IS NOT NULL
 
                 AND last_training_activity_at < NOW()
+
                     - MAKE_INTERVAL(
                         days => $4::int
                     )
         ),
 
         inactive_affected_crew AS (
-            SELECT DISTINCT u.user_id
+
+            SELECT DISTINCT
+                u.user_id
 
             FROM scoped_crew u
 
             INNER JOIN inactive_ships s
+
                 ON s.ship_id = u.ship_id
+
                 AND s.company_id = u.company_id
 
             WHERE LOWER(
@@ -3441,16 +3511,20 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         fully_ready AS (
-            SELECT DISTINCT u.user_id
+
+            SELECT DISTINCT
+                u.user_id
 
             FROM scoped_crew u
 
             INNER JOIN user_competency_matrix m
+
                 ON m.user_id = u.user_id
 
             WHERE m.readiness_score >= 80
 
                 AND NOT EXISTS (
+
                     SELECT 1
 
                     FROM certificates cert
@@ -3459,6 +3533,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
 
                         AND (
                             cert.company_id IS NULL
+
                             OR cert.company_id = u.company_id
                         )
 
@@ -3480,6 +3555,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         assessment_records AS (
+
             SELECT
                 aa.attempt_id,
                 aa.user_id,
@@ -3494,9 +3570,11 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             FROM assessment_attempts aa
 
             INNER JOIN scoped_crew u
+
                 ON u.user_id = aa.user_id
 
             INNER JOIN assessments a
+
                 ON a.assessment_id = aa.assessment_id
 
             WHERE a.is_deleted IS NOT TRUE
@@ -3512,10 +3590,12 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         latest_attempts AS (
+
             SELECT DISTINCT ON (
                 user_id,
                 assessment_id
             )
+
                 user_id,
                 assessment_id,
                 is_passed,
@@ -3528,6 +3608,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             FROM assessment_records
 
             WHERE status = 'evaluated'
+
                 AND is_passed IS NOT NULL
 
             ORDER BY
@@ -3544,6 +3625,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         ready_with_failures AS (
+
             SELECT
                 r.user_id,
 
@@ -3554,6 +3636,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             FROM fully_ready r
 
             INNER JOIN latest_attempts a
+
                 ON a.user_id = r.user_id
 
             WHERE a.is_passed = FALSE
@@ -3566,6 +3649,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
         -- ====================================================
 
         unreviewed_assessments AS (
+
             SELECT
                 attempt_id,
                 user_id,
@@ -3578,7 +3662,29 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             FROM assessment_records
 
             WHERE status = 'evaluated'
+
                 AND reviewed_by IS NULL
+        ),
+
+        -- ====================================================
+        -- ALERT 7: ONBOARD SEAFARERS WITHOUT A SHIP
+        -- ====================================================
+
+        onboard_without_ship AS (
+
+            SELECT DISTINCT
+                u.user_id,
+                u.company_id
+
+            FROM scoped_crew u
+
+            WHERE LOWER(
+                TRIM(
+                    COALESCE(u.status::text, '')
+                )
+            ) = 'onboard'
+
+                AND u.ship_id IS NULL
         )
 
         -- ====================================================
@@ -3593,6 +3699,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 SELECT COUNT(DISTINCT user_id)::int
 
                 FROM scoped_crew
+
             ) AS total_seafarers,
 
             -- ================================================
@@ -3603,6 +3710,7 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 SELECT COUNT(*)::int
 
                 FROM expired_companies
+
             ) AS expired_company_count,
 
             (
@@ -3611,15 +3719,20 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 FROM scoped_crew u
 
                 INNER JOIN expired_companies c
+
                     ON c.company_id = u.company_id
+
             ) AS expired_company_crew,
 
             (
                 SELECT MAX(
+
                     CURRENT_DATE - latest_expired_at::date
+
                 )::int
 
                 FROM expired_companies
+
             ) AS expired_subscription_days,
 
             -- ================================================
@@ -3630,14 +3743,18 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 SELECT COUNT(DISTINCT user_id)::int
 
                 FROM upcoming_officers
+
             ) AS upcoming_officer_count,
 
             (
                 SELECT MIN(
+
                     disembarkation_date::date - CURRENT_DATE
+
                 )::int
 
                 FROM upcoming_officers
+
             ) AS nearest_disembarkation_days,
 
             -- ================================================
@@ -3648,43 +3765,62 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 SELECT COUNT(*)::int
 
                 FROM zero_completion_ships
+
             ) AS zero_completion_ship_count,
 
             (
                 SELECT COALESCE(
+
                     SUM(overdue_assignments),
+
                     0
+
                 )::int
 
                 FROM zero_completion_ships
+
             ) AS zero_completion_assignments,
 
             (
                 SELECT COUNT(*)::int
 
                 FROM overdue_affected_crew
+
             ) AS overdue_crew_count,
 
             (
                 SELECT FLOOR(
+
                     EXTRACT(
+
                         EPOCH FROM (
+
                             NOW()
+
                             - MIN(oldest_overdue_assignment)
+
                             - MAKE_INTERVAL(days => $2::int)
                         )
+
                     ) / 86400
+
                 )::int
 
                 FROM zero_completion_ships
+
             ) AS oldest_training_overdue_days,
 
             (
                 SELECT COALESCE(
+
                     JSONB_AGG(
+
                         TO_JSONB(s)
+
                         ORDER BY s.overdue_assignments DESC
+
                     ),
+
                     '[]'::jsonb
                 )
 
@@ -3700,34 +3836,49 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 SELECT COUNT(*)::int
 
                 FROM inactive_ships
+
             ) AS inactive_ship_count,
 
             (
                 SELECT COUNT(*)::int
 
                 FROM inactive_affected_crew
+
             ) AS inactive_crew_count,
 
             (
                 SELECT FLOOR(
+
                     EXTRACT(
+
                         EPOCH FROM (
+
                             NOW()
+
                             - MIN(last_training_activity_at)
+
                             - MAKE_INTERVAL(days => $4::int)
                         )
+
                     ) / 86400
+
                 )::int
 
                 FROM inactive_ships
+
             ) AS oldest_ship_overdue_days,
 
             (
                 SELECT COALESCE(
+
                     JSONB_AGG(
+
                         TO_JSONB(s)
+
                         ORDER BY s.last_training_activity_at ASC
+
                     ),
+
                     '[]'::jsonb
                 )
 
@@ -3743,24 +3894,32 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 SELECT COUNT(*)::int
 
                 FROM fully_ready
+
             ) AS fully_ready_count,
 
             (
                 SELECT COUNT(*)::int
 
                 FROM ready_with_failures
+
             ) AS ready_failed_assessment_count,
 
             (
                 SELECT FLOOR(
+
                     EXTRACT(
+
                         EPOCH FROM (
+
                             NOW() - MIN(oldest_failure_at)
                         )
+
                     ) / 86400
+
                 )::int
 
                 FROM ready_with_failures
+
             ) AS oldest_failed_assessment_days,
 
             -- ================================================
@@ -3771,25 +3930,45 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 SELECT COUNT(*)::int
 
                 FROM unreviewed_assessments
+
             ) AS unreviewed_assessment_count,
 
             (
                 SELECT COUNT(DISTINCT user_id)::int
 
                 FROM unreviewed_assessments
+
             ) AS unreviewed_crew_count,
 
             (
                 SELECT FLOOR(
+
                     EXTRACT(
+
                         EPOCH FROM (
+
                             NOW() - MIN(attempt_at)
                         )
+
                     ) / 86400
+
                 )::int
 
                 FROM unreviewed_assessments
-            ) AS oldest_unreviewed_days
+
+            ) AS oldest_unreviewed_days,
+
+            -- ================================================
+            -- ONBOARD SEAFARERS WITHOUT A SHIP
+            -- ================================================
+
+            (
+                SELECT COUNT(DISTINCT user_id)::int
+
+                FROM onboard_without_ship
+
+            ) AS onboard_without_ship_count
+
     `;
 
     // ========================================================
@@ -3797,10 +3976,10 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
     // ========================================================
 
     const { rows } = await db.query(query, [
-        companyId,         // $1
-        courseDays,        // $2
-        contractDays,      // $3
-        shipInactiveDays,  // $4
+        companyId,          // $1
+        courseDays,         // $2
+        contractDays,       // $3
+        shipInactiveDays,   // $4
     ]);
 
     const data = rows[0];
@@ -3808,23 +3987,34 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
     const totalSeafarers =
         Number(data.total_seafarers ?? 0);
 
+    const onboardWithoutShipCount =
+        Number(data.onboard_without_ship_count ?? 0);
+
     // ========================================================
     // BUILD GENERAL ALERTS
     // ========================================================
 
     const alerts = [
+
+        // ====================================================
+        // ALERT 1: EXPIRED SUBSCRIPTIONS
+        // ====================================================
+
         {
             key: "expired_subscriptions",
 
             title:
                 roleId === 1
+
                     ? `${data.expired_company_count} companies still active after subscription expiry`
+
                     : "Your company subscription has expired",
 
             description:
                 `${data.expired_company_crew} seafarers belong to the affected companies.`,
 
-            count: data.expired_company_count,
+            count:
+                data.expired_company_count,
 
             severity: "critical",
 
@@ -3838,6 +4028,10 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             ),
         },
 
+        // ====================================================
+        // ALERT 2: UPCOMING SENIOR OFFICER DISEMBARKATION
+        // ====================================================
+
         {
             key: "upcoming_officer_disembarkation",
 
@@ -3847,7 +4041,8 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             description:
                 "Masters, chief officers, chief engineers and second engineers. Relief arrangements are not currently tracked.",
 
-            count: data.upcoming_officer_count,
+            count:
+                data.upcoming_officer_count,
 
             severity: "high",
 
@@ -3861,6 +4056,10 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             ),
         },
 
+        // ====================================================
+        // ALERT 3: SHIPS WITH OVERDUE TRAINING
+        // ====================================================
+
         {
             key: "ships_no_training_completion",
 
@@ -3870,13 +4069,15 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             description:
                 `${data.zero_completion_assignments} assigned training courses remain incomplete after the allowed ${courseDays}-day completion period.`,
 
-            count: data.zero_completion_ship_count,
+            count:
+                data.zero_completion_ship_count,
 
             severity: "high",
 
             unit: "ships",
 
-            ships: data.overdue_ships ?? [],
+            ships:
+                data.overdue_ships ?? [],
 
             priority: buildDashboardAlertPriority(
                 "ships_no_training_completion",
@@ -3885,6 +4086,10 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 totalSeafarers
             ),
         },
+
+        // ====================================================
+        // ALERT 4: INACTIVE SHIPS
+        // ====================================================
 
         {
             key: "ships_training_inactive",
@@ -3895,13 +4100,15 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             description:
                 "Based on the latest recorded training enrollment or completion date.",
 
-            count: data.inactive_ship_count,
+            count:
+                data.inactive_ship_count,
 
             severity: "high",
 
             unit: "ships",
 
-            ships: data.inactive_ships ?? [],
+            ships:
+                data.inactive_ships ?? [],
 
             priority: buildDashboardAlertPriority(
                 "ships_training_inactive",
@@ -3910,6 +4117,10 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 totalSeafarers
             ),
         },
+
+        // ====================================================
+        // ALERT 5: READY SEAFARERS WITH ASSESSMENT FAILURES
+        // ====================================================
 
         {
             key: "ready_seafarers_failed_assessment",
@@ -3935,6 +4146,10 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
             ),
         },
 
+        // ====================================================
+        // ALERT 6: ASSESSMENTS WITHOUT REVIEWER
+        // ====================================================
+
         {
             key: "assessments_without_reviewer",
 
@@ -3958,29 +4173,77 @@ async function fetchDashboardGeneralAlerts(scope, rules) {
                 totalSeafarers
             ),
         },
+
+        // ====================================================
+        // ALERT 7: ONBOARD SEAFARERS WITHOUT A SHIP
+        // ====================================================
+
+        {
+            key: "onboard_without_ship",
+
+            title:
+                `${onboardWithoutShipCount} seafarers marked onboard with no ship recorded`,
+
+            description:
+                "They are missing from every ship's readiness figures.",
+
+            count:
+                onboardWithoutShipCount,
+
+            severity: "medium",
+
+            unit: "seafarers",
+
+            priority: buildDashboardAlertPriority(
+                "onboard_without_ship",
+                null,
+                onboardWithoutShipCount,
+                totalSeafarers
+            ),
+        },
+
     ];
 
-    // Only return active alert categories.
+    // ========================================================
+    // ONLY RETURN ACTIVE ALERT CATEGORIES
+    // ========================================================
+
     const activeAlerts = alerts.filter(
         (alert) => Number(alert.count) > 0
     );
 
+    // ========================================================
+    // RETURN GENERAL ALERTS
+    // ========================================================
+
     return {
-        scope: serializeDashboardScope(scope),
+
+        scope:
+            serializeDashboardScope(scope),
 
         rules: {
-            course_completion_days: courseDays,
-            contract_lookahead_days: contractDays,
-            ship_inactive_days: shipInactiveDays,
+
+            course_completion_days:
+                courseDays,
+
+            contract_lookahead_days:
+                contractDays,
+
+            ship_inactive_days:
+                shipInactiveDays,
         },
 
-        total_seafarers: totalSeafarers,
+        total_seafarers:
+            totalSeafarers,
 
-        total_alerts: activeAlerts.length,
+        total_alerts:
+            activeAlerts.length,
 
-        alerts: activeAlerts,
+        alerts:
+            activeAlerts,
 
-        generated_at: new Date().toISOString(),
+        generated_at:
+            new Date().toISOString(),
     };
 }
 
