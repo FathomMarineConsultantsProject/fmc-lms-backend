@@ -3176,3 +3176,106 @@ export const requestBulkIncidentTraining = async (req, res) => {
         }
     }
 };
+
+
+export const updateIncidentTrainingRequestStatus = async (req, res) => {
+    // Only Super Admin can approve or decline training requests
+    const roleId = Number(req.user?.role_id);
+
+    if (roleId !== ROLE_SUPERADMIN) {
+        return res.status(403).json({
+            success: false,
+            error: "Only Superadmin can approve or decline training requests",
+        });
+    }
+
+    const requestId = String(req.params.requestId ?? "");
+    const { status } = req.body ?? {};
+
+    // Validate request ID
+    if (
+        !/^[1-9]\d{0,18}$/.test(requestId) ||
+        BigInt(requestId) > 9223372036854775807n
+    ) {
+        return res.status(400).json({
+            success: false,
+            error: "Invalid training request ID",
+        });
+    }
+
+    // Validate requested status
+    const allowedStatuses = ["Approved", "Declined"];
+
+    if (!allowedStatuses.includes(status)) {
+        return res.status(400).json({
+            success: false,
+            error: "Status must be either Approved or Declined",
+        });
+    }
+
+    try {
+        // Update only the specific pending request
+        const { rows } = await db.query(
+            `
+            UPDATE public.incident_training_requests
+            SET
+                status = $2,
+                updated_at = NOW()
+            WHERE id = $1::bigint
+                AND status = 'Pending'
+            RETURNING *
+            `,
+            [requestId, status]
+        );
+
+        // Check why the request was not updated
+        if (rows.length === 0) {
+            const existingRequest = await db.query(
+                `
+                SELECT
+                    id,
+                    incident_id,
+                    status
+                FROM public.incident_training_requests
+                WHERE id = $1::bigint
+                `,
+                [requestId]
+            );
+
+            // Request does not exist
+            if (existingRequest.rows.length === 0) {
+                return res.status(404).json({
+                    success: false,
+                    error: "Training request not found",
+                });
+            }
+
+            // Request has already been processed
+            return res.status(409).json({
+                success: false,
+                error: "Only pending training requests can be approved or declined",
+                current_status: existingRequest.rows[0].status,
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message:
+                status === "Approved"
+                    ? "Training request approved successfully"
+                    : "Training request declined successfully",
+            data: rows[0],
+        });
+
+    } catch (error) {
+        console.error(
+            "Error updating incident training request status:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            error: "Failed to update training request status",
+        });
+    }
+};

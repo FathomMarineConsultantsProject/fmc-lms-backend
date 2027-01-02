@@ -14,6 +14,7 @@ import {
   generateDashboard,
   getIncidentTraining,
   getIncidentTrainingPrefill,
+  updateIncidentTrainingRequestStatus,
 } from "../controller/incidentsController.js";
 
 export const router = Router();
@@ -77,4 +78,9 @@ router.get(
     "/:id/training/prefill",
     requireAuth,
     getIncidentTrainingPrefill
+);
+
+router.patch(
+    "/training-requests/:requestId/status",
+    updateIncidentTrainingRequestStatus
 );
